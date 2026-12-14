@@ -647,6 +647,160 @@ ui_lite(void)
 	say("hakios: SpringBoard: ui_lite: Reduce Transparency on (%s)\n", set != NULL ? "libAccessibility" : "preferences only");
 }
 
+/*
+ * dl_max (upstream common's inject_sb.c display_link_rates, by oosexgang; ported for mona 2026-12-14).
+ * After a page of the home screen settles, UIKit's UIViewInProcessAnimationManager -- the display link that runs
+ * the animations done in SpringBoard's own process -- asks for 20..30 a second, so they go at 30 (frames 33.3 ms
+ * apart). On an iPhone with ProMotion the lower rate saves power; here the panel refreshes at 120 whatever is drawn.
+ * With dl_max=1 (the default; dl_max=0 turns it off) the rates asked of that one display link are dropped and it
+ * runs at the panel's rate. The other display links keep what they ask (the clock's 10 and 60, motion effects' 32).
+ * With touch_lat=1 every display link made and every rate asked is said ("hakios: display link ...").
+ */
+typedef struct {
+	float minimum, maximum, preferred;
+} frame_rate_range;
+
+static id (*original_display_link_with)(id self, SEL selector, id target, SEL action);
+static void (*original_set_fps)(id self, SEL selector, long fps);
+static void (*original_set_range)(id self, SEL selector, frame_rate_range range);
+static bool dl_say, dl_max = true;
+static unsigned dl_said;
+#define DL_SAY_MAX 300
+#define DL_FULL_FOR "UIViewInProcessAnimationManager"
+static char dl_full;                    /* the key of the mark a display link made for DL_FULL_FOR carries */
+
+static bool
+dl_boot_arg(const char *arguments, const char *name)
+{
+	const char *at = strstr(arguments, name);
+
+	return at != NULL && (at == arguments || at[-1] == ' ');
+}
+
+static bool
+full_rate(id link)
+{
+	return dl_max && objc_getAssociatedObject(link, &dl_full) != NULL;
+}
+
+static const char *
+dl_caller(const void *address, char *buffer, size_t size)
+{
+	Dl_info info;
+	const char *image;
+
+	if (dladdr(address, &info) == 0 || info.dli_fname == NULL) {
+		snprintf(buffer, size, "%p", address);
+		return buffer;
+	}
+	image = strrchr(info.dli_fname, '/') ? strrchr(info.dli_fname, '/') + 1 : info.dli_fname;
+	snprintf(buffer, size, "%s+%#lx", image, (unsigned long)((uintptr_t)address - (uintptr_t)info.dli_fbase));
+	return buffer;
+}
+
+static id
+display_link_with(id self, SEL selector, id target, SEL action)
+{
+	id link = original_display_link_with(self, selector, target, action);
+	char who[256];
+
+	if (link != NULL && target != NULL && strcmp(object_getClassName(target), DL_FULL_FOR) == 0) {
+		objc_setAssociatedObject(link, &dl_full, (id)kCFBooleanTrue, OBJC_ASSOCIATION_ASSIGN);
+	}
+	if (dl_say && dl_said++ < DL_SAY_MAX) {
+		say("hakios: display link %p made for -[%s %s] by %s\n", (void *)link, target ? object_getClassName(target) : "nil",
+		    action ? sel_getName(action) : "", dl_caller(__builtin_return_address(0), who, sizeof(who)));
+	}
+	return link;
+}
+
+static void
+set_fps(id self, SEL selector, long fps)
+{
+	char who[256];
+
+	if (dl_say && dl_said++ < DL_SAY_MAX) {
+		say("hakios: display link %p asked for %ld a second%s by %s\n", (void *)self, fps, full_rate(self) ? " (dropped)" : "",
+		    dl_caller(__builtin_return_address(0), who, sizeof(who)));
+	}
+	original_set_fps(self, selector, full_rate(self) ? 0 : fps);
+}
+
+static void
+set_range(id self, SEL selector, frame_rate_range range)
+{
+	char who[256];
+
+	if (dl_say && dl_said++ < DL_SAY_MAX) {
+		say("hakios: display link %p asked for %.0f..%.0f, %.0f a second%s by %s\n", (void *)self, range.minimum,
+		    range.maximum, range.preferred, full_rate(self) ? " (dropped)" : "", dl_caller(__builtin_return_address(0), who, sizeof(who)));
+	}
+	if (full_rate(self)) {
+		range = (frame_rate_range){ 0, 0, 0 };
+	}
+	original_set_range(self, selector, range);
+}
+
+/* two type encodings alike but for the offsets and sizes in them, which are the compiler's to choose */
+static bool
+same_types(const char *a, const char *b)
+{
+	if (a == NULL || b == NULL) {
+		return false;
+	}
+	for (;;) {
+		while (*a >= '0' && *a <= '9') a++;
+		while (*b >= '0' && *b <= '9') b++;
+		if (*a != *b) {
+			return false;
+		}
+		if (*a == 0) {
+			return true;
+		}
+		a++, b++;
+	}
+}
+
+static void
+display_link_rates(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	Class link = objc_getClass("CADisplayLink");
+	Method made, fps, range;
+
+	if (link == NULL || sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0) {
+		return;
+	}
+	dl_say = dl_boot_arg(arguments, "touch_lat=1");
+	dl_max = !dl_boot_arg(arguments, "dl_max=0");
+	if (!dl_say && !dl_max) {
+		return;
+	}
+	/* (in each, the original is kept before the replacement is set: another thread can call it at once) */
+	if ((made = class_getClassMethod(link, sel_registerName("displayLinkWithTarget:selector:"))) != NULL) {
+		original_display_link_with = (id (*)(id, SEL, id, SEL))method_getImplementation(made);
+		method_setImplementation(made, (IMP)display_link_with);
+	}
+	if ((fps = class_getInstanceMethod(link, sel_registerName("setPreferredFramesPerSecond:"))) != NULL) {
+		original_set_fps = (void (*)(id, SEL, long))method_getImplementation(fps);
+		method_setImplementation(fps, (IMP)set_fps);
+	}
+	/* set_range takes the range as three floats by value: with any other argument it would pass on garbage */
+	if ((range = class_getInstanceMethod(link, sel_registerName("setPreferredFrameRateRange:"))) != NULL &&
+	    !same_types(method_getTypeEncoding(range), "v28@0:8{CAFrameRateRange=fff}16")) {
+		say("hakios: display links: -setPreferredFrameRateRange: takes %s here, not a CAFrameRateRange; left alone\n",
+		    method_getTypeEncoding(range) != NULL ? method_getTypeEncoding(range) : "?");
+		range = NULL;
+	}
+	if (range != NULL) {
+		original_set_range = (void (*)(id, SEL, frame_rate_range))method_getImplementation(range);
+		method_setImplementation(range, (IMP)set_range);
+	}
+	say("hakios: display links: made %s, fps %s, range %s%s\n", made ? "ok" : "NO", fps ? "ok" : "NO", range ? "ok" : "NO",
+	    dl_max ? "; " DL_FULL_FOR "'s at the panel's rate (dl_max=1)" : "");
+}
+
 /* ---- the side button's long press ---------------------------------------------------------------- */
 
 /*
@@ -1337,6 +1491,7 @@ hakios_springboard_init(void)
 	    0x1f1c91480UL, (IMP)snapshot_output_format);
 	plain_vibrancy();
 	ui_lite();
+	display_link_rates();
 	wallpaper_hide();
 	original_lock_long_press = (void (*)(id, SEL, id))replace_method("SBLockHardwareButton", "longPress:", 0x1c4f6ab44UL,
 	    (IMP)lock_long_press);
