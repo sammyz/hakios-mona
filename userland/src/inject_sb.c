@@ -616,6 +616,37 @@ plain_vibrancy(void)
 	say("hakios: SpringBoard: no GPU draws, vibrant views are plain (the lock screen's clock is white)\n");
 }
 
+/*
+ * Boot-arg ui_lite=1 (upstream common's ui_lite, docs/boot-args: Reduce Transparency): the dock, folders,
+ * Control Centre and the widget platters show plain colours instead of blurring what is behind them every
+ * frame -- the blurs are the frames that take 26-35 ms on mona's GPU (scan3, 12-13). The accessibility
+ * setting EnhancedBackgroundContrastEnabled, set through libAccessibility's own setter when it is there
+ * (which tells every process), else in its preferences domain, before SpringBoard draws. /var is new
+ * every boot, so a boot without the argument has the blur back.
+ */
+static void
+ui_lite(void)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	const char *arg;
+	void (*set)(unsigned char);
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0 || (arg = strstr(args, "ui_lite=")) == NULL ||
+	    (arg != args && arg[-1] != ' ') || arg[8] == '0') {
+		return;
+	}
+	CFPreferencesSetValue(CFSTR("EnhancedBackgroundContrastEnabled"), kCFBooleanTrue, CFSTR("com.apple.Accessibility"),
+	    kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+	CFPreferencesSynchronize(CFSTR("com.apple.Accessibility"), kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+	dlopen("/usr/lib/libAccessibility.dylib", RTLD_LAZY);
+	set = (void (*)(unsigned char))dlsym(RTLD_DEFAULT, "_AXSSetEnhanceBackgroundContrastEnabled");
+	if (set != NULL) {
+		set(1);
+	}
+	say("hakios: SpringBoard: ui_lite: Reduce Transparency on (%s)\n", set != NULL ? "libAccessibility" : "preferences only");
+}
+
 /* ---- the side button's long press ---------------------------------------------------------------- */
 
 /*
@@ -1178,6 +1209,92 @@ load_tweaks(void)
 	}
 }
 
+static id
+wallpaper_window(void)
+{
+	id app = SEND(id, objc_getClass("UIApplication"), "sharedApplication");
+	id windows = app != NULL ? SEND(id, app, "windows") : NULL;
+	unsigned long count = windows != NULL ? SEND(unsigned long, windows, "count") : 0;
+
+	for (unsigned long i = 0; i < count; i++) {
+		id window = ((id (*)(id, SEL, unsigned long))objc_msgSend)(windows, sel_registerName("objectAtIndex:"), i);
+		const char *name = object_getClassName(window);
+
+		if (strcasestr(name, "wallpaper") != NULL || strcasestr(name, "poster") != NULL) {
+			return window;
+		}
+	}
+	return NULL;
+}
+
+/* Whether the home screen is what is showing: unlocked, no application in front. */
+static bool
+wallpaper_home_showing(void)
+{
+	Class manager = objc_getClass("SBLockScreenManager");
+	id shared = manager != NULL ? SEND(id, manager, "sharedInstance") : NULL;
+	id app = SEND(id, objc_getClass("UIApplication"), "sharedApplication");
+
+	if (shared == NULL || SEND(BOOL, shared, "isUILocked")) {
+		return false;
+	}
+	/* (a selector nobody answers would abort SpringBoard: unlocked is then all that is known) */
+	if (app == NULL || !class_respondsToSelector(object_getClass(app), sel_registerName("_accessibilityFrontMostApplication"))) {
+		return app != NULL;
+	}
+	return SEND(id, app, "_accessibilityFrontMostApplication") == NULL;
+}
+
+static void
+wallpaper_hide_pass(unsigned attempt)
+{
+	id window = wallpaper_window();
+	id sublayers = NULL;
+	unsigned long count = 0;
+
+	if (window != NULL && wallpaper_home_showing()) {
+		sublayers = SEND(id, SEND(id, window, "layer"), "sublayers");
+		count = SEND(unsigned long, sublayers, "count");
+	}
+	if (count == 0) {
+		if (attempt < 720) {
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+				wallpaper_hide_pass(attempt + 1);
+			});
+		} else {
+			say("hakios: SpringBoard: wallpaper_freeze=2: timed out waiting for wallpaper layers on the home screen\n");
+		}
+		return;
+	}
+	for (unsigned long i = 0; i < count; i++) {
+		id layer = SEND1(id, sublayers, "objectAtIndex:", unsigned long, i);
+
+		SEND1(void, layer, "setHidden:", BOOL, YES);
+	}
+	say("hakios: SpringBoard: wallpaper_freeze=2: %s (%lu layers hidden)\n", object_getClassName(window), count);
+}
+
+static void
+wallpaper_hide(void)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+	char *rest = args, *arg;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return;
+	}
+	while ((arg = strsep(&rest, " ")) != NULL) {
+		if (strcmp(arg, "wallpaper_freeze=2") == 0) {
+			say("hakios: SpringBoard: wallpaper_freeze=2: waiting for the home screen\n");
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+				wallpaper_hide_pass(0);
+			});
+			return;
+		}
+	}
+}
+
 __attribute__((constructor))
 static void
 hakios_springboard_init(void)
@@ -1219,6 +1336,8 @@ hakios_springboard_init(void)
 	snapshot_format = replace_method_of_kind('+', "XBApplicationSnapshotManifestImpl", "_outputFormatForSnapshot:",
 	    0x1f1c91480UL, (IMP)snapshot_output_format);
 	plain_vibrancy();
+	ui_lite();
+	wallpaper_hide();
 	original_lock_long_press = (void (*)(id, SEL, id))replace_method("SBLockHardwareButton", "longPress:", 0x1c4f6ab44UL,
 	    (IMP)lock_long_press);
 	poster_switcher = replace_method("SBMainDisplayPolicyAggregator", "_allowsCapabilityPosterSwitcherWithExplanation:",
