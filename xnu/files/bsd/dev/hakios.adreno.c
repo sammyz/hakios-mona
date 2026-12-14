@@ -3349,16 +3349,20 @@ step_zap_load(void)
 #define GRAS_NC_MODE_CNTL       GPU_WORD(0x8602)
 #define RB_CMP_DBG_ECO_CNTL     GPU_WORD(0x8e28)
 
+/* KGSL overrides the gen7_3_0 default for Mona's LPDDR4X (ddr_device_type 7). */
+#define MONA_HIGHEST_BANK_BIT   14u
+
 /*
  * mona (Adreno 710, gen7_3_0: no BV/LPAC pipes, "no_cb"): the vendor's gen7_start, without what
- * needs its power-up register list, LLCC, protection and clock gating. Highest bank bit 15
- * (adreno-gpulist.h), minimum access length 32 and UBWC 4 (dt). No address-mode registers: gen7
+ * needs its power-up register list, LLCC, protection and clock gating. Minimum access length
+ * 32 and UBWC 4 (dt). No address-mode registers: gen7
  * is 64-bit only, and writing the a6xx ones aborts.
  */
 static void
 core_start_gen7(void)
 {
-	const uint32_t hbb_lo = (15 - 13) & 3, hbb_hi = ((15 - 13) >> 2) & 1;
+	const uint32_t hbb = MONA_HIGHEST_BANK_BIT - 13;
+	const uint32_t hbb_lo = hbb & 3, hbb_hi = (hbb >> 2) & 1;
 
 	put(&gpu, "rbbm_gbif_client_qos_cntl", RBBM_GBIF_CLIENT_QOS_CNTL, 3);
 	put(&gpu, "uche_gbif_gx_config", UCHE_GBIF_GX_CONFIG, 0x010240e0);
@@ -3370,7 +3374,7 @@ core_start_gen7(void)
 	put(&gpu, "rb_nc_mode_cntl", GPU_WORD(0x8e08), 1u << 11 | hbb_hi << 10 | 1u << 4 | hbb_lo << 1);
 	put(&gpu, "tpl1_nc_mode_cntl", GPU_WORD(0xb604), hbb_hi << 4 | hbb_lo << 1);
 	put(&gpu, "sp_nc_mode_cntl", GPU_WORD(0xae02), hbb_hi << 10 | 2u << 4 | hbb_lo << 1);
-	put(&gpu, "gras_nc_mode_cntl", GRAS_NC_MODE_CNTL, (15u - 13) << 5);
+	put(&gpu, "gras_nc_mode_cntl", GRAS_NC_MODE_CNTL, hbb << 5);
 	put(&gpu, "uche_mode_cntl", GPU_WORD(0x0e01), hbb_lo << 21);
 	put(&gpu, "rbbm_interface_hang_int_cntl", RBBM_INTERFACE_HANG_INT_CNTL, 1u << 30 | 0xcfffff);
 	put(&gpu, "uche_client_pf", UCHE_CLIENT_PF, 1u << 7);
@@ -4064,8 +4068,8 @@ hakios_gpu_parameter(uint32_t which, uint64_t *value)
 	case 0x07:                              /* PRIORITIES */
 		*value = 1;
 		return true;
-	case 0x10:                              /* HIGHEST_BANK_BIT (KGSL gen7_3_0: 15) */
-		*value = adreno_is_mona ? 15 : 14;
+	case 0x10:                              /* HIGHEST_BANK_BIT */
+		*value = adreno_is_mona ? MONA_HIGHEST_BANK_BIT : 14;
 		return true;
 	case 0x12:                              /* UBWC_SWIZZLE */
 		*value = 6;
