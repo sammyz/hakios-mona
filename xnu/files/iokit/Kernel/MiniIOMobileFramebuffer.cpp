@@ -155,6 +155,47 @@ static TUNABLE(uint32_t, gFilter, "fb_filter", 1);
 static TUNABLE(uint32_t, gRefreshHz, "fb_hz", kFBRefreshHz);
 static TUNABLE(uint32_t, gOnTheBeat, "fb_beat", 1);
 /*
+ * Scanout (boot-arg fb_scanout=1; upstream common's fb_scanout, ported for mona 2026-12-13): a frame that is the window
+ * server's one surface over the whole display, made in one piece for it (MiniIOSurfaceSetScanout), is not copied at all --
+ * the display's pipe fetches the surface itself and its scaler (QSEED3) stretches it to the panel, as Android shows its
+ * frames. Any other frame is drawn into the firmware's framebuffer as before, and the pipe is pointed back at that. The
+ * pipe, control path and interface are mona's (display_probe, 12-13: the firmware scans out through vig0 0xae05000 from
+ * 0xb8000000, ctl0 0xae16000, the DSI interface 0xae36000; Linux dpu_hw_sspp.c / dpu_hw_ctl.c for the registers):
+ * fb_pipe=, fb_ctl=, fb_intf=, fb_pipe_bit= for another phone. An underrun at the interface in the first flips (the
+ * controller cannot fetch this kernel's memory) undoes it: the firmware's buffer is shown again.
+ */
+static TUNABLE(uint32_t, gScanout, "fb_scanout", 0);
+static TUNABLE(uint32_t, gScanPipe, "fb_pipe", 0x0ae05000);
+static TUNABLE(uint32_t, gScanCtl, "fb_ctl", 0x0ae16000);
+static TUNABLE(uint32_t, gScanIntf, "fb_intf", 0x0ae36000);
+static TUNABLE(uint32_t, gScanBit, "fb_pipe_bit", 0);
+static TUNABLE(uint64_t, gScanRegion, "fb_region", 0x2b00000);       /* the display region's size from the framebuffer on */           /* vig0's bit in CTL_FLUSH (dpu_hw_ctl.c) */
+#define SSPP_SRC_SIZE           0x00
+#define SSPP_SRC_XY             0x08
+#define SSPP_SRC0_ADDR          0x14
+#define SSPP_SRC_YSTRIDE0       0x24
+#define SSPP_SW_PIX_EXT         0x100                   /* C0, C1C2, C3 at 0x10 apart: LR, TB, REQ_PIXELS */
+#define QSEED                   0xa00
+#define QSEED_OP_MODE           (QSEED + 0x04)
+#define QSEED_PHASE_STEP_Y_H    (QSEED + 0x10)
+#define QSEED_PHASE_STEP_Y_V    (QSEED + 0x14)
+#define QSEED_PHASE_STEP_UV_H   (QSEED + 0x18)
+#define QSEED_PHASE_STEP_UV_V   (QSEED + 0x1c)
+#define QSEED_PRELOAD           (QSEED + 0x20)
+#define QSEED_SRC_SIZE_Y_RGB_A  (QSEED + 0x40)
+#define QSEED_SRC_SIZE_UV       (QSEED + 0x44)
+#define QSEED_DST_SIZE          (QSEED + 0x48)
+#define QSEED_PHASE_INIT_Y_H    (QSEED + 0x90)
+#define CTL_FLUSH               0x18
+#define CTL_INTF_ACTIVE         0xf4
+#define CTL_INTF_FLUSH          0x110
+#define CTL_FLUSH_INTF          (1u << 31)
+#define INTF_INTR_STATUS        0x1c4                   /* bit 0: an underrun */
+#define INTF_INTR_CLEAR         0x1c8
+extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+class IOMobileFramebuffer;
+static IOMobileFramebuffer * gScanning;
+/*
  * Boot-arg fb_threads=N (1 to 8): so many processors scale a frame onto the panel together (see
  * drawRows()). Three by default: a frame is in the panel's memory 3 ms after its turn instead of 9
  * to 10 (the phone, 15 October; fb_threads=1 is how it was).
@@ -312,6 +353,29 @@ public:
 	unsigned        fHelpersBusy, fHelpersStarted;
 	uint32_t *      fHelperBlend[7];
 	void record(MiniIOSurface * s);
+	/* scanout (fb_scanout) */
+	bool            fScanOK;
+	volatile uint32_t * fPipeRegs;
+	volatile uint32_t * fCtlRegs;
+	volatile uint32_t * fIntfRegs;
+	uint32_t        fIntfMask, fPipeBit, fFirmwarePhys;
+	uint32_t        fPipeSaved[13];
+	bool            fPipeScaled, fPending, fPendingIsSurface, fOnSurface;
+	uint32_t        fScaledW, fScaledH, fScaledStride;
+	MiniIOSurface * fFrontSurface;          /* on the panel (held, shownReading up); NULL: the firmware's buffer */
+	MiniIOSurface * fPendingSurface;        /* flushed, not yet taken at a refresh */
+	IOLock *        fFlipLock;
+	uint32_t        fFlipChecks, fStatScanned, fStatUnderruns, fStatFlushLate;
+	bool            fScanEver;              /* a surface has been fetched by the pipe since the start */
+	void scanStart(void);
+	void pipeScaled(MiniIOSurface * s);
+	void pipeUnscaled(void);
+	void flushAddress(uint32_t address);
+	bool pollFlipSettle(void);
+	void flipSettle(void);
+	void showSurface(MiniIOSurface * s, uint64_t address);
+	void showFirmware(void);
+	MiniIOSurface * scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, uint64_t * address);
 };
 
 OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
@@ -476,6 +540,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
 	/* for who draws with the GPU (userland/src/eagl.c): a frame need not be waited for before it is handed over */
 	setProperty("HakiosWaitsForGPU", kOSBooleanTrue);
+	scanStart();
 	publishModes();
 	setName("disp0");
 	registerService();
@@ -932,6 +997,331 @@ IOMobileFramebuffer::presenter(void)
 }
 
 /* A swap's surfaces onto the panel, once the GPU is done with them. */
+/* a register page mapped uncached, or NULL */
+static volatile uint32_t *
+scanMap(uint32_t phys)
+{
+	vm_offset_t base = ml_io_map((vm_offset_t) (phys & ~0xfffu), 0x1000);
+
+	return base != 0 ? (volatile uint32_t *) (base + (phys & 0xfffu)) : NULL;
+}
+
+/*
+ * The display's clocks must be on before its registers are touched (a read without them is an SError on redwood):
+ * mona's firmware leaves them on (display_probe, ui4: GCC disp_ahb 0x137004 = 0x9, dispcc mdss_ahb 0x8094 and mdp 0x8008
+ * on, the MDSS power switch 0xaf09000 on). Read only; anything off, and scanout is not used.
+ */
+void
+IOMobileFramebuffer::scanStart(void)
+{
+	volatile uint32_t * gcc, * dispcc, * gdsc;
+	uint32_t ahb, mdssAhb, mdp, power, fetched;
+	unsigned slots;
+
+	if (!gScanout) {
+		return;
+	}
+	gcc = scanMap(0x00137004);
+	ahb = gcc != NULL ? *gcc : 0;
+	if ((ahb & 1) == 0 || (ahb & (1u << 31)) != 0) {
+		IOLog("MiniIOMobileFramebuffer: scanout: the display's bus clock is off (gcc %#x): off\n", ahb);
+		return;
+	}
+	dispcc = scanMap(0x0af08000);
+	gdsc = scanMap(0x0af09000);
+	mdssAhb = dispcc != NULL ? dispcc[0x94 / 4] : 0;
+	mdp = dispcc != NULL ? dispcc[0x08 / 4] : 0;
+	power = gdsc != NULL ? *gdsc : 0;
+	if ((mdssAhb & (1u << 31)) != 0 || (mdp & (1u << 31)) != 0 || (mdssAhb & 1) == 0 || (mdp & 1) == 0 ||
+	    (power & (1u << 31)) == 0) {
+		IOLog("MiniIOMobileFramebuffer: scanout: the display block's clocks or power are off (ahb %#x mdp %#x gdsc %#x): off\n",
+		    mdssAhb, mdp, power);
+		return;
+	}
+	fPipeRegs = scanMap(gScanPipe);
+	fCtlRegs = scanMap(gScanCtl);
+	fIntfRegs = scanMap(gScanIntf);
+	if (fPipeRegs == NULL || fCtlRegs == NULL || fIntfRegs == NULL) {
+		IOLog("MiniIOMobileFramebuffer: scanout: registers not mapped: off\n");
+		return;
+	}
+	fetched = fPipeRegs[SSPP_SRC0_ADDR / 4];
+	if (vinfo.v_physaddr == 0 || fetched != (uint32_t) vinfo.v_physaddr || (vinfo.v_physaddr >> 32) != 0) {
+		IOLog("MiniIOMobileFramebuffer: scanout: the pipe at %#x fetches %#x, not the framebuffer at %#llx: off\n", gScanPipe,
+		    fetched, (unsigned long long) vinfo.v_physaddr);
+		return;
+	}
+	fFirmwarePhys = (uint32_t) vinfo.v_physaddr;
+	/* which interfaces the control path drives: their bits for CTL_INTF_FLUSH (dpu_hw_ctl.c: CTL_INTF_ACTIVE) */
+	fIntfMask = fCtlRegs[CTL_INTF_ACTIVE / 4];
+	if (fIntfMask == 0) {
+		fIntfMask = 1u << (((gScanIntf & 0xfffff) - 0x34000) >> 12);
+	}
+	fPipeBit = gScanBit;
+	{
+		static const uint32_t at[13] = { SSPP_SRC_SIZE, SSPP_SRC_XY, SSPP_SRC_YSTRIDE0, 0x100, 0x104, 0x108, 0x110, 0x114, 0x118,
+						 0x120, 0x124, 0x128, QSEED_OP_MODE };
+
+		for (unsigned i = 0; i < 13; i++) {
+			fPipeSaved[i] = fPipeRegs[at[i] / 4];
+		}
+	}
+	{
+		/* the display's own region after the firmware's framebuffer (mona's DT: cont_splash_region, 0x2b00000 from it) */
+		const uint64_t firmware = ((uint64_t) vinfo.v_rowbytes * vinfo.v_height + 0xffffULL) & ~0xffffULL;
+
+		slots = MiniIOSurfaceSetScanout(fWidth, fHeight, (uint64_t) fFirmwarePhys + firmware,
+		    gScanRegion > firmware ? gScanRegion - firmware : 0);
+	}
+	if (slots == 0) {
+		IOLog("MiniIOMobileFramebuffer: scanout: no memory put aside for the window server's frames: off\n");
+		return;
+	}
+	fFlipLock = IOLockAlloc();
+	IOLog("MiniIOMobileFramebuffer: scanout: on, %u frames of %ux%u, the pipe at %#x (size %#x stride %u, scaler %#x, flush bit %u), "
+	    "control path %#x (interfaces %#x), interface %#x (interrupts %#x)\n", slots, fWidth, fHeight, gScanPipe, fPipeSaved[0],
+	    fPipeSaved[2], fPipeSaved[12], fPipeBit, gScanCtl, fIntfMask, gScanIntf, fIntfRegs[INTF_INTR_STATUS / 4]);
+	fIntfRegs[INTF_INTR_CLEAR / 4] = 1;
+	gScanning = this;
+	fScanOK = true;
+}
+
+/*
+ * The pipe set to fetch S (its size and stride) and stretch it to the panel with its scaler: what Linux's dpu_plane
+ * writes for an RGB plane scaled up (_dpu_plane_setup_scaler3, dpu_hw_setup_scaler3) -- bilinear, phase steps of the
+ * source's size over the panel's in 21 fractional bits, the default preload, the pixel extension asking for the whole
+ * source; the scaler's switch last. Double-buffered: taken with the address at the flush's refresh. (upstream common)
+ */
+void
+IOMobileFramebuffer::pipeScaled(MiniIOSurface * s)
+{
+	const uint32_t w = s->info.width, h = s->info.height, stride = s->info.bytesPerRow;
+	const uint32_t stepX = (uint32_t) (((uint64_t) 1 << 21) * w / fPanelWidth), stepY = (uint32_t) (((uint64_t) 1 << 21) * h / fPanelHeight);
+	const uint32_t op = 1u | 3u << 16 | 1u << 31 | 1u << 14 | 1u << 10 | 1u << 29;
+
+	if (fPipeScaled && w == fScaledW && h == fScaledH && stride == fScaledStride) {
+		return;
+	}
+	for (uint32_t i = 0; i < 4; i++) {
+		fPipeRegs[(QSEED_PHASE_INIT_Y_H + 4 * i) / 4] = 0;
+	}
+	fPipeRegs[QSEED_PHASE_STEP_Y_H / 4] = stepX;
+	fPipeRegs[QSEED_PHASE_STEP_Y_V / 4] = stepY;
+	fPipeRegs[QSEED_PHASE_STEP_UV_H / 4] = stepX;
+	fPipeRegs[QSEED_PHASE_STEP_UV_V / 4] = stepY;
+	fPipeRegs[QSEED_PRELOAD / 4] = 4u | 3u << 8 | 4u << 16 | 3u << 24;
+	fPipeRegs[QSEED_SRC_SIZE_Y_RGB_A / 4] = w | h << 16;
+	fPipeRegs[QSEED_SRC_SIZE_UV / 4] = w | h << 16;
+	fPipeRegs[QSEED_DST_SIZE / 4] = fPanelWidth | fPanelHeight << 16;
+	for (uint32_t c = 0; c < 3; c++) {
+		fPipeRegs[(SSPP_SW_PIX_EXT + 0x10 * c) / 4] = 0;
+		fPipeRegs[(SSPP_SW_PIX_EXT + 0x10 * c + 4) / 4] = 0;
+		fPipeRegs[(SSPP_SW_PIX_EXT + 0x10 * c + 8) / 4] = h << 16 | w;
+	}
+	fPipeRegs[SSPP_SRC_SIZE / 4] = h << 16 | w;
+	fPipeRegs[SSPP_SRC_XY / 4] = 0;
+	fPipeRegs[SSPP_SRC_YSTRIDE0 / 4] = stride;
+	fPipeRegs[QSEED_OP_MODE / 4] = op;
+	fPipeScaled = true;
+	fScaledW = w;
+	fScaledH = h;
+	fScaledStride = stride;
+	if (!fScanEver) {
+		IOLog("MiniIOMobileFramebuffer: scanout: the window server's %ux%u surfaces (stride %u) stretched to the panel by the pipe's "
+		    "scaler, phase steps %#x %#x\n", w, h, stride, stepX, stepY);
+	}
+}
+
+/* ...and back as the firmware left it, for the firmware's buffer: the panel's size, unscaled */
+void
+IOMobileFramebuffer::pipeUnscaled(void)
+{
+	static const uint32_t at[12] = { SSPP_SRC_SIZE, SSPP_SRC_XY, SSPP_SRC_YSTRIDE0, 0x100, 0x104, 0x108, 0x110, 0x114, 0x118,
+					 0x120, 0x124, 0x128 };
+
+	if (!fPipeScaled) {
+		return;
+	}
+	for (unsigned i = 0; i < 12; i++) {
+		fPipeRegs[at[i] / 4] = fPipeSaved[i];
+	}
+	fPipeRegs[QSEED_OP_MODE / 4] = fPipeSaved[12];
+	fPipeScaled = false;
+}
+
+/* the new address into the pipe and the flush: the interface's (CTL_INTF_FLUSH first), then the pipe's and the interface's bit
+ * (a video interface takes the flush at its frame start: dpu_encoder_phys_vid) */
+void
+IOMobileFramebuffer::flushAddress(uint32_t address)
+{
+	__builtin_arm_dsb(0xf);
+	fPipeRegs[SSPP_SRC0_ADDR / 4] = address;
+	fCtlRegs[CTL_INTF_FLUSH / 4] = fIntfMask;
+	fCtlRegs[CTL_FLUSH / 4] = (1u << fPipeBit) | CTL_FLUSH_INTF;
+	__builtin_arm_dsb(0xf);
+}
+
+/*
+ * The frame flushed last taken by the panel (the flush's bit clears as the new address takes, at a refresh): what was on
+ * the panel before it lets go of it -- a surface of the window server's, which the GPU may draw into again. Whether a flip
+ * is still waiting.
+ */
+bool
+IOMobileFramebuffer::pollFlipSettle(void)
+{
+	MiniIOSurface * drop = NULL;
+	bool pending;
+
+	if (fFlipLock == NULL) {
+		return false;
+	}
+	IOLockLock(fFlipLock);
+	if (fPending && (fCtlRegs[CTL_FLUSH / 4] & (1u << fPipeBit)) == 0) {
+		drop = fFrontSurface;
+		fFrontSurface = fPendingSurface;
+		fOnSurface = fPendingIsSurface;
+		fPendingSurface = NULL;
+		fPending = false;
+	}
+	pending = fPending;
+	IOLockUnlock(fFlipLock);
+	if (drop != NULL) {
+		OSDecrementAtomic((volatile SInt32 *) &drop->shownReading);
+		MiniIOSurfaceDrop(drop);
+	}
+	return pending;
+}
+
+extern "C" void
+hakios_display_poll_settle(void)
+{
+	if (gScanning != NULL) {
+		(void) gScanning->pollFlipSettle();
+	}
+}
+
+/* before the next frame: the flip before it taken (25 ms at most: three refreshes), and the interface looked at */
+void
+IOMobileFramebuffer::flipSettle(void)
+{
+	uint32_t waited = 0;
+	uint32_t intr;
+
+	while (pollFlipSettle() && waited < 250) {
+		delay_for_interval(100, NSEC_PER_USEC);
+		waited++;
+	}
+	if (waited == 250) {
+		fStatFlushLate++;
+		/* taken as done: the next flush carries the address anyway */
+		IOLockLock(fFlipLock);
+		MiniIOSurface * drop = fFrontSurface;
+		fFrontSurface = fPendingSurface;
+		fOnSurface = fPendingIsSurface;
+		fPendingSurface = NULL;
+		fPending = false;
+		IOLockUnlock(fFlipLock);
+		if (drop != NULL) {
+			OSDecrementAtomic((volatile SInt32 *) &drop->shownReading);
+			MiniIOSurfaceDrop(drop);
+		}
+	}
+	intr = fIntfRegs[INTF_INTR_STATUS / 4];
+	if ((intr & 1) != 0) {
+		fIntfRegs[INTF_INTR_CLEAR / 4] = 1;
+		fStatUnderruns++;
+		if (fFlipChecks < 30 && fScanEver) {
+			MiniIOSurface * drop;
+
+			IOLog("MiniIOMobileFramebuffer: scanout: AN UNDERRUN after %u flips: undone, the firmware's buffer shown again\n",
+			    fFlipChecks);
+			pipeUnscaled();
+			flushAddress(fFirmwarePhys);
+			IOLockLock(fFlipLock);
+			drop = fFrontSurface;
+			fFrontSurface = NULL;
+			fOnSurface = false;
+			fScanOK = false;
+			IOLockUnlock(fFlipLock);
+			if (drop != NULL) {
+				OSDecrementAtomic((volatile SInt32 *) &drop->shownReading);
+				MiniIOSurfaceDrop(drop);
+			}
+			return;
+		}
+	}
+	fFlipChecks++;
+}
+
+/* the window server's surface S itself (at ADDRESS) to the panel at the next refresh, stretched by the pipe: held, and its
+ * shownReading up, until another frame has taken its place */
+void
+IOMobileFramebuffer::showSurface(MiniIOSurface * s, uint64_t address)
+{
+	MiniIOSurface * held = MiniIOSurfaceCopy(s->sid);
+
+	if (held == NULL) {
+		return;
+	}
+	OSIncrementAtomic((volatile SInt32 *) &held->shownReading);
+	pipeScaled(held);
+	flushAddress((uint32_t) address);
+	IOLockLock(fFlipLock);
+	fPending = true;
+	fPendingIsSurface = true;
+	fPendingSurface = held;
+	IOLockUnlock(fFlipLock);
+	fStatScanned++;
+	fScanEver = true;
+}
+
+/* the firmware's buffer, drawn into, back on the panel at the next refresh */
+void
+IOMobileFramebuffer::showFirmware(void)
+{
+	pipeUnscaled();
+	flushAddress(fFirmwarePhys);
+	IOLockLock(fFlipLock);
+	fPending = true;
+	fPendingIsSurface = false;
+	fPendingSurface = NULL;
+	IOLockUnlock(fFlipLock);
+}
+
+/*
+ * Whether this swap's frame can be shown as it is: one layer, at the bottom, a surface made in one piece for the pipe
+ * (BGRA, its whole picture over the whole display, whose rows lie in its memory), and nothing that reads the frame as
+ * drawn here (a recording, fb_diff). Its address, or NULL.
+ */
+MiniIOSurface *
+IOMobileFramebuffer::scanoutOf(const uint8_t * swap, MiniIOSurface ** surfaces, uint64_t * address)
+{
+	MiniIOSurface * s = surfaces[0];
+	int32_t src[4], dst[4];
+
+	if (!fScanOK || fRecBase != NULL || fDiff || s == NULL || swapWord(swap, SWAP_SURFACE(0)) == 0) {
+		return NULL;
+	}
+	for (unsigned layer = 1; layer < SWAP_LAYERS; layer++) {
+		if (swapWord(swap, SWAP_SURFACE(layer)) != 0) {
+			return NULL;
+		}
+	}
+	if (s->info.bytesPerElement != 4 || s->info.planeCount != 0 || s->info.width != fWidth || s->info.height != fHeight ||
+	    (uint64_t) s->info.offset + (uint64_t) s->info.bytesPerRow * s->info.height > s->info.allocSize ||
+	    s->info.bytesPerRow < s->info.width * 4) {
+		return NULL;
+	}
+	memcpy(src, swap + SWAP_SOURCE(0), sizeof(src));
+	memcpy(dst, swap + SWAP_DEST(0), sizeof(dst));
+	if (!((src[2] <= 0 || src[3] <= 0) || (src[0] == 0 && src[1] == 0 && src[2] == (int32_t) s->info.width && src[3] == (int32_t) s->info.height)) ||
+	    !((dst[2] <= 0 || dst[3] <= 0) || (dst[0] == 0 && dst[1] == 0 && dst[2] == (int32_t) fWidth && dst[3] == (int32_t) fHeight))) {
+		return NULL;
+	}
+	*address = MiniIOSurfaceScanoutAddress(s);
+	return *address != 0 && (*address & 63) == 0 && (*address >> 32) == 0 ? s : NULL;
+}
+
 void
 IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 {
@@ -998,7 +1388,22 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    swapWord(swap, SWAP_ID), fSwapsShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)),
 		    swapWord(swap, SWAP_SURFACE(2)), swapWord(swap, SWAP_SURFACE(3)), set, swapWord(swap, SWAP_LAYERS_CLEARED));
 	}
-	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+	uint64_t scanAddress = 0;
+	MiniIOSurface * scan = NULL;
+
+	if (fScanOK) {
+		flipSettle();
+		scan = fScanOK ? scanoutOf(swap, surfaces, &scanAddress) : NULL;
+	}
+	if (scan != NULL) {
+		if (!fGraphics) {
+			fGraphics = true;
+			PE_initialize_console(NULL, kPEGraphicsMode);
+		}
+		showSurface(scan, scanAddress);
+		layers = 1;
+	}
+	for (unsigned layer = 0; scan == NULL && layer < SWAP_LAYERS; layer++) {
 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
 		int32_t src[4], dst[4];
 		MiniIOSurface * s;
@@ -1046,6 +1451,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			}
 		}
 	}
+	if (scan == NULL && fScanOK && (fOnSurface || fPendingIsSurface)) {
+		showFirmware();         /* (drawn into the firmware's buffer while a surface was on the panel) */
+	}
 	drawn = mach_absolute_time();
 	if (recorded != NULL) {
 		record(recorded);
@@ -1083,6 +1491,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
 		    fStatHeld, fStatLost, fStatSwapsLate);
 		fStatSwapsLate = 0;
+		if (gScanout) {
+			IOLog("MiniIOMobileFramebuffer: scanout: %u of them fetched by the pipe itself, %u underruns, %u flips not taken in 25 ms%s\n",
+			    fStatScanned, fStatUnderruns, fStatFlushLate, fScanOK ? "" : " (off)");
+			fStatScanned = 0;
+			fStatUnderruns = fStatFlushLate = 0;
+		}
 		for (different = 0; different < 8 && fStatSurfaces[different] != 0; different++) {
 		}
 		if (different == 8 && fStatFrames > 8) {

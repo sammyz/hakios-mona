@@ -169,6 +169,11 @@ struct hakios_show {
 #define GPU_BUFFER_MAX          (256u << 20)
 #define GPU_SUBMIT_CMDS         128
 #define GPU_SUBMIT_BOS          8192
+#define MSM_SUBMIT_BO_READ      0x0001
+#define MSM_SUBMIT_BO_WRITE     0x0002
+#define GPU_SHOWN_WAIT_MS       20      /* (a surface on the panel: the next refresh takes its place within 8.3 ms at 120 Hz) */
+extern "C" void hakios_display_poll_settle(void);       /* MiniIOMobileFramebuffer.cpp: the flip taken, the shown surface let go */
+static uint32_t gGPUShownWaits;
 #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
 #define GPU_ASK_AGAIN_US        50              /* while waiting for the core: how long between two looks at how far it is (was 200) */
 #define GPU_PUSH_AGAIN_MS       4               /* a surface is pushed out of the cache again for a submission this long after the last */
@@ -788,13 +793,15 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 	if (s == NULL) {
 		return kIOReturnNotFound;
 	}
-	if (s->client != NULL) {
+	if (s->client != NULL && s->scanoutPhys == 0) {
 		/* (memory of a program's own with a surface made around it: not in whole pages, and seldom in rows the GPU takes) */
 		MiniIOSurfaceDrop(s);
 		return kIOReturnUnsupported;
 	}
 	size = round_page_64(s->info.allocSize);
-	memory = IOSubMemoryDescriptor::withSubRange(s->memory, PAGE_SIZE, size, kIODirectionInOut);
+	/* (a piece of the display's own region for the window server's frames: the pixels are `client` itself, MiniIOSurface.cpp) */
+	memory = s->client != NULL ? IOSubMemoryDescriptor::withSubRange(s->client, 0, size, kIODirectionInOut) :
+	    IOSubMemoryDescriptor::withSubRange(s->memory, PAGE_SIZE, size, kIODirectionInOut);
 	if (memory == NULL || size == 0 || size > GPU_BUFFER_MAX) {
 		OSSafeReleaseNULL(memory);
 		MiniIOSurfaceDrop(s);
@@ -825,9 +832,10 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 	if (b != NULL) {
 		memory->release();
 		MiniIOSurfaceDrop(s);
-	} else if ((b = newBuffer(s->memory, PAGE_SIZE, size, 0, &request->handle)) != NULL) {
+	} else if ((b = s->client != NULL ? newBuffer(s->client, 0, size, 0, &request->handle) :
+	    newBuffer(s->memory, PAGE_SIZE, size, 0, &request->handle)) != NULL) {
 		b->memory = memory;
-		b->kernel = s->kbase + PAGE_SIZE;
+		b->kernel = s->kpixels;
 		b->surface = s;
 		gGPUStat.surfaces++;
 	}
@@ -890,6 +898,34 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		goto out;
 	}
 	IOLockLock(gGPULock);
+	/*
+	 * (upstream common's BoardGPU.cpp, ported for mona 2026-12-13) A surface this submission draws into that the display's
+	 * pipe is fetching right now (fb_scanout: MiniIOSurface shownReading): waited for, the lock let go meanwhile, until the
+	 * next frame has taken its place on the panel; past GPU_SHOWN_WAIT_MS the submission goes on all the same.
+	 */
+	for (uint32_t waited = 0; waited < GPU_SHOWN_WAIT_MS * 10; waited++) {
+		bool reading = false;
+
+		for (uint32_t i = 0; i < request->nr_bos && !reading; i++) {
+			struct gpu_buffer * b = buffer(bos[i].handle);
+			uint32_t flags = bos[i].flags;
+
+			reading = b != NULL && b->surface != NULL && b->surface->shownReading != 0 &&
+			    ((flags & MSM_SUBMIT_BO_WRITE) != 0 || (flags & (MSM_SUBMIT_BO_READ | MSM_SUBMIT_BO_WRITE)) == 0);
+		}
+		if (!reading) {
+			break;
+		}
+		if (waited == 1) {
+			gGPUShownWaits++;
+		}
+		IOLockUnlock(gGPULock);
+		if (waited != 0) {
+			delay_for_interval(100, NSEC_PER_USEC);
+		}
+		hakios_display_poll_settle();
+		IOLockLock(gGPULock);
+	}
 	/*
 	 * The GPU reads memory and writes memory. What this processor's cache holds of an IOSurface
 	 * (somebody has written it, or has read it, as the display's driver does, and the GPU is to

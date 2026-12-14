@@ -124,6 +124,14 @@ public:
 	uint32_t                        useCount[2];
 	uint32_t                        purgeable;
 	bool                            traced;         /* made by a program of boot-arg surftrace_of: its ports are said too */
+	/*
+	 * (upstream common's scanout, ported for mona 2026-12-13) The display's pipe is fetching these pixels itself
+	 * (MiniIOMobileFramebuffer fb_scanout): a GPU submission that draws into them waits until another frame has taken
+	 * their place on the panel (hakios.gpu.cpp). And the physical address of `memory` when it is one piece below 4 GB
+	 * put aside for the window server's frames (MiniIOSurfaceSetScanout); 0 otherwise.
+	 */
+	volatile uint32_t               shownReading;
+	uint64_t                        scanoutPhys;    /* where its pixels start, when they are a scanout piece; 0 otherwise */
 
 	virtual bool
 	init(void) APPLE_KEXT_OVERRIDE
@@ -167,6 +175,13 @@ void            MiniIOSurfaceClearKept(void);
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
 MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
 void            MiniIOSurfaceDrop(MiniIOSurface * surface);
+/*
+ * Scanout (fb_scanout): COUNT pieces of memory in one piece below 4 GB put aside for the window server's frames of
+ * WIDTH x HEIGHT, for the display's pipe to fetch; how many were. And a surface's pixels' physical address when it
+ * has one of them, else 0.
+ */
+unsigned        MiniIOSurfaceSetScanout(uint32_t width, uint32_t height, uint64_t regionPhys, uint64_t regionSize);
+uint64_t        MiniIOSurfaceScanoutAddress(MiniIOSurface * surface);
 /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */
 mach_port_name_t MiniIOSurfaceMakeSendRight(task_t task, MiniIOSurface * surface);
 

@@ -4471,11 +4471,16 @@ hakios_adreno_minute(void)
  */
 static struct block dispcc = { "dispcc", 0x0af00000, 0x2000 };          /* dt: clock-controller@af00000 */
 static struct block disp_intf = { "intf1", 0x0ae36000, 0x300 };         /* dt: mdss_dsi0's mdp_intf_base */
-#define GCC_DISP_AHB_CBCR       0x27004
-#define DISPCC_MDSS_CORE_GDSCR  0x1004          /* dt: disp_cc_mdss_core_gdsc */
-#define DISPCC_MDSS_PCLK0_CBCR  0x1010
-#define DISPCC_MDSS_MDP_CBCR    0x1014
-#define DISPCC_MDSS_AHB_CBCR    0x1050
+/*
+ * redwood's (SM7325) offsets, and mona's (parrot): Motorola's kernel drivers/clk/qcom/gcc-parrot.c (probe turns
+ * 0x37004 on: gcc_disp_ahb_clk, the display's bus clock, critical there) and dispcc-parrot.c (disp_cc_mdss_ahb_clk
+ * 0x8094, disp_cc_mdss_mdp_clk 0x8008, pclk0 0x8004), mona's live DT (disp0_cc_mdss_core_gdsc at 0xaf09000).
+ */
+#define GCC_DISP_AHB_CBCR       (adreno_is_mona ? 0x37004 : 0x27004)
+#define DISPCC_MDSS_CORE_GDSCR  (adreno_is_mona ? 0x9000 : 0x1004)     /* dt: disp_cc_mdss_core_gdsc */
+#define DISPCC_MDSS_PCLK0_CBCR  (adreno_is_mona ? 0x8004 : 0x1010)
+#define DISPCC_MDSS_MDP_CBCR    (adreno_is_mona ? 0x8008 : 0x1014)
+#define DISPCC_MDSS_AHB_CBCR    (adreno_is_mona ? 0x8094 : 0x1050)
 #define INTF_TIMING_ENGINE_EN   0x000
 #define INTF_HSYNC_CTL          0x008           /* clocks a line << 16 | of which the pulse */
 #define INTF_VSYNC_PERIOD       0x00c           /* clocks a frame */
@@ -4541,6 +4546,9 @@ display_probe(void)
 
 	step = newest_step = 0;
 	fine = 1;
+	if (adreno_is_mona) {
+		dispcc.size = 0x10000;          /* (its power switch at 0x9000) */
+	}
 	announce("the display: has its clock controller its bus clock (gcc 0x127004; GCC answers always)");
 	/* (enable bit clear, whatever the off bit says: seen reading 0 on mona with the GPU kept, 2026-12-13; upstream
 	 * hakios-xnu-kernel common drivers/board/adreno.c hakios_display_scan_start() writes it the same way) */

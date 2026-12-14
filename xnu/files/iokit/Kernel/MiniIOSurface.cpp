@@ -181,6 +181,111 @@ surfaceMemoryClear(thread_call_param_t unused0 __unused, thread_call_param_t unu
 	MiniIOSurfaceClearKept();
 }
 
+/*
+ * Scanout (upstream common's MiniIOSurface.cpp, ported for mona 2026-12-13): the window server's frames of the display's
+ * size are made in one piece below 4 GB, for the display's pipe to fetch them itself (MiniIOMobileFramebuffer
+ * fb_scanout), from pieces put aside as the display starts -- asked for when the window server makes its surfaces,
+ * upstream found no such piece left by then.
+ */
+#define SCANOUT_SLOTS   4
+static uint32_t gScanoutWidth, gScanoutHeight;
+static IOLock * gScanoutLock;
+static uint32_t gScanoutSaid;
+static struct {
+	IOBufferMemoryDescriptor *      memory;         /* a piece of the kernel's own memory: its first page the surface's state */
+	IOMemoryDescriptor *            pixels;         /* ...or a piece of the display's own region (pixels alone, write-combined) */
+	IOMemoryMap *                   kmap;           /* (the latter, seen from the kernel) */
+	uint64_t                        phys;           /* where its pixels start */
+	bool                            busy;
+	bool                            lingering;     /* let go by its surface while somebody else still held the memory */
+} gScanoutSlot[SCANOUT_SLOTS];
+
+/* what a slot's surface holds of it: whose retain count says whether somebody else still has the memory */
+static OSObject *
+scanoutHeld(unsigned i)
+{
+	return gScanoutSlot[i].memory != NULL ? (OSObject *) gScanoutSlot[i].memory : (OSObject *) gScanoutSlot[i].pixels;
+}
+
+/* zeroes the processor wrote, out of its cache before the GPU draws or the display fetches underneath */
+static void
+surfaceMemoryWriteBack(const void * from, vm_size_t bytes)
+{
+	for (uintptr_t line = (uintptr_t) from & ~(uintptr_t) 63; line < (uintptr_t) from + bytes; line += 64) {
+		__asm__ volatile ("dc civac, %0" : : "r" (line) : "memory");
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+unsigned
+MiniIOSurfaceSetScanout(uint32_t width, uint32_t height, uint64_t regionPhys, uint64_t regionSize)
+{
+	/* a frame's rows as the window server lays them out, and room to spare */
+	const vm_size_t bytes = PAGE_SIZE + round_page(((width * 4 + 255) & ~255u) * (vm_size_t) height + 65536);
+	unsigned made = 0;
+
+	if (gScanoutLock != NULL || width == 0 || height == 0) {
+		return 0;
+	}
+	gScanoutLock = IOLockAlloc();
+	for (unsigned i = 0; i < SCANOUT_SLOTS; i++) {
+		IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, 0x00000000fffff000ULL);
+		uint64_t phys = memory != NULL ? memory->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
+
+		if (memory == NULL || phys == 0 || phys + bytes > 0x100000000ULL) {
+			IOLog("MiniIOSurface: scanout: no piece %u of %lu KB below 4 GB (%s %#llx)\n", i, (unsigned long) (bytes >> 10),
+			    memory == NULL ? "none given" : "given at", (unsigned long long) phys);
+			OSSafeReleaseNULL(memory);
+			break;
+		}
+		gScanoutSlot[i].memory = memory;
+		gScanoutSlot[i].phys = phys + PAGE_SIZE;
+		made++;
+	}
+	/*
+	 * mona (12-13): the kernel's memory is all above 4 GB (the loader's window), where the pipe's 32-bit address does not
+	 * reach. What is left of the display's own region (the firmware's splash memory, below 4 GB, which the pipe fetches
+	 * from already) after the firmware's framebuffer: pieces of pixels alone, the surface's state page in its own memory.
+	 */
+	if (made == 0 && regionSize != 0) {
+		const uint64_t piece = (bytes - PAGE_SIZE + 0xffffULL) & ~0xffffULL;
+		uint64_t at = (regionPhys + 0xffffULL) & ~0xffffULL;
+
+		for (unsigned i = 0; i < SCANOUT_SLOTS && at + piece <= regionPhys + regionSize && at + piece <= 0x100000000ULL; i++) {
+			IOMemoryDescriptor * pixels = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress) at, (IOByteCount) piece,
+			    kIODirectionInOut);
+			IOMemoryMap * kmap = pixels != NULL && pixels->prepare() == kIOReturnSuccess ?
+			    pixels->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : NULL;
+
+			if (kmap == NULL) {
+				IOLog("MiniIOSurface: scanout: the display's memory at %#llx cannot be mapped\n", (unsigned long long) at);
+				OSSafeReleaseNULL(pixels);
+				break;
+			}
+			gScanoutSlot[i].pixels = pixels;
+			gScanoutSlot[i].kmap = kmap;
+			gScanoutSlot[i].phys = at;
+			at += piece;
+			made++;
+		}
+		IOLog("MiniIOSurface: scanout: %u pieces of %llu KB in the display's own region (%#llx, %llu KB after the firmware's "
+		    "framebuffer), write-combined\n", made, (unsigned long long) (piece >> 10), (unsigned long long) regionPhys,
+		    (unsigned long long) (regionSize >> 10));
+	}
+	IOLog("MiniIOSurface: scanout: %u pieces of %lu KB below 4 GB put aside for the window server's %ux%u frames, the first at %#llx\n",
+	    made, (unsigned long) (bytes >> 10), width, height, (unsigned long long) gScanoutSlot[0].phys);
+	gScanoutWidth = made != 0 ? width : 0;
+	gScanoutHeight = made != 0 ? height : 0;
+	return made;
+}
+
+uint64_t
+MiniIOSurfaceScanoutAddress(MiniIOSurface * surface)
+{
+	return surface != NULL && surface->scanoutPhys != 0 ? surface->scanoutPhys + surface->info.offset : 0;
+}
+
 /* Memory for a surface: the state page and `bytes` after it, all zeroes. */
 static IOBufferMemoryDescriptor *
 surfaceMemory(vm_size_t bytes)
@@ -285,12 +390,43 @@ MiniIOSurface::free(void)
 
 	OSSafeReleaseNULL(values);
 	OSSafeReleaseNULL(clientMap);
+	if (client != NULL && scanoutPhys != 0) {
+		/* (a piece of the display's region: back to its place, as below) */
+		IOLockLock(gScanoutLock);
+		for (unsigned i = 0; i < SCANOUT_SLOTS; i++) {
+			if (gScanoutSlot[i].pixels != NULL && gScanoutSlot[i].pixels == client) {
+				if (client->getRetainCount() == 2) {
+					gScanoutSlot[i].busy = false;
+				} else {
+					gScanoutSlot[i].lingering = true;
+				}
+			}
+		}
+		IOLockUnlock(gScanoutLock);
+		client->release();
+		client = NULL;
+	}
 	if (client != NULL) {
 		client->complete();
 		client->release();
 		client = NULL;
 	}
-	if (memory != NULL) {
+	if (memory != NULL && scanoutPhys != 0) {
+		/* (back to its place, for the window server's next frame; one somebody else still holds is given again once let go) */
+		IOLockLock(gScanoutLock);
+		for (unsigned i = 0; i < SCANOUT_SLOTS; i++) {
+			if (gScanoutSlot[i].memory == memory) {
+				if (memory->getRetainCount() == 2) {
+					gScanoutSlot[i].busy = false;
+				} else {
+					gScanoutSlot[i].lingering = true;
+				}
+			}
+		}
+		IOLockUnlock(gScanoutLock);
+		memory->release();
+		memory = NULL;
+	} else if (memory != NULL) {
 		surfaceMemoryBack(memory);
 		memory = NULL;
 	}
@@ -612,7 +748,59 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		alloc = dictNumber(props, "IOSurfaceAllocSize", (uint32_t) needed);
 	}
 
-	s->memory = surfaceMemory((vm_size_t) PAGE_SIZE + (wrapped ? 0 : alloc));
+	/* the window server's frames, the display's size: a piece put aside for the display's pipe (MiniIOSurfaceSetScanout) */
+	if (wrapped == NULL && planeCount == 0 && bpe == 4 && gScanoutWidth != 0 && width == gScanoutWidth && height == gScanoutHeight) {
+		char who[32] = "";
+		/* (QuartzCore's own frames for the display ask for the region "PurpleGfxMem", the display's on Apple's phones; the
+		 * window server's other surfaces of the display's size took a piece each otherwise, upstream's scan5 run) */
+		OSString * region = OSDynamicCast(OSString, props->getObject("IOSurfaceMemoryRegion"));
+
+		proc_selfname(who, sizeof(who));
+		/* (mona 12-13: backboardd's frames alternate between a "PurpleGfxMem" surface and one with no region -- its only two of
+		 * the display's size -- so both are taken while a piece is free; another program's never) */
+		if (strcmp(who, "backboardd") == 0 && (region == NULL || region->isEqualTo("PurpleGfxMem"))) {
+			IOLockLock(gScanoutLock);
+			for (unsigned i = 0; i < SCANOUT_SLOTS; i++) {
+				if (gScanoutSlot[i].busy && gScanoutSlot[i].lingering && scanoutHeld(i)->getRetainCount() == 1) {
+					gScanoutSlot[i].busy = gScanoutSlot[i].lingering = false;
+				}
+			}
+			for (unsigned i = 0; i < SCANOUT_SLOTS && s->scanoutPhys == 0; i++) {
+				if (gScanoutSlot[i].memory != NULL && !gScanoutSlot[i].busy &&
+				    gScanoutSlot[i].memory->getCapacity() >= (vm_size_t) PAGE_SIZE + alloc) {
+					gScanoutSlot[i].busy = true;
+					s->memory = gScanoutSlot[i].memory;
+					s->memory->retain();
+					s->scanoutPhys = gScanoutSlot[i].phys;
+				} else if (gScanoutSlot[i].pixels != NULL && !gScanoutSlot[i].busy &&
+				    gScanoutSlot[i].pixels->getLength() >= alloc) {
+					/* (the pixels alone: the surface is then one made around memory, its state page its own) */
+					gScanoutSlot[i].busy = true;
+					s->client = gScanoutSlot[i].pixels;
+					s->client->retain();
+					s->kpixels = (uint8_t *) gScanoutSlot[i].kmap->getVirtualAddress();
+					s->scanoutPhys = gScanoutSlot[i].phys;
+				}
+			}
+			IOLockUnlock(gScanoutLock);
+			if (s->memory != NULL) {
+				bzero(s->memory->getBytesNoCopy(), (size_t) PAGE_SIZE + alloc);
+				surfaceMemoryWriteBack(s->memory->getBytesNoCopy(), (vm_size_t) PAGE_SIZE + alloc);
+			} else if (s->client != NULL) {
+				bzero(s->kpixels, alloc);
+				__asm__ volatile ("dsb sy" ::: "memory");
+			}
+		}
+		if (gScanoutSaid < 12) {
+			gScanoutSaid++;
+			IOLog("MiniIOSurface: a %ux%u surface of %s's (%u bytes, region %s): %s (%#llx)\n", width, height, who, alloc,
+			    region != NULL ? region->getCStringNoCopy() : "none",
+			    s->scanoutPhys != 0 ? "in one piece, for the display's pipe" : "as any other", (unsigned long long) s->scanoutPhys);
+		}
+	}
+	if (s->memory == NULL) {
+		s->memory = surfaceMemory((vm_size_t) PAGE_SIZE + (wrapped || s->client != NULL ? 0 : alloc));
+	}
 	if (s->memory == NULL) {
 		IOLog("MiniIOSurface: no memory for %u bytes (%u surfaces, %llu MB in use)\n", alloc, gSurfaceCount,
 		    gSurfaceBytes >> 20);
@@ -622,7 +810,9 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	}
 	s->kbase = (uint8_t *) s->memory->getBytesNoCopy();
 	s->values = OSDictionary::withCapacity(4);
-	s->kpixels = s->kbase + PAGE_SIZE;
+	if (s->client == NULL) {
+		s->kpixels = s->kbase + PAGE_SIZE;
+	}
 	if (wrapped != NULL) {
 		s->clientTask = current_task();
 		s->clientAddress = wrapped->unsigned64BitValue();
@@ -1018,7 +1208,8 @@ IOSurfaceRootUserClient::addRef(MiniIOSurface * surface)
 	ref->surface = surface;
 	ref->map = map;
 	if (surface->client != NULL && surface->clientTask != fTask) {
-		ref->pixelMap = surface->client->createMappingInTask(fTask, 0, kIOMapAnywhere);
+		ref->pixelMap = surface->client->createMappingInTask(fTask, 0,
+		    kIOMapAnywhere | (surface->scanoutPhys != 0 ? kIOMapWriteCombineCache : 0));
 	}
 	surfaceHold(surface);
 	return ref;
