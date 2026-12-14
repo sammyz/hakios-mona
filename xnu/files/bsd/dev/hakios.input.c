@@ -44,6 +44,9 @@ hakios_tl(const char *format, ...)
 	vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
 	loader_log_line(line);
+	if (strncmp(line, "tl: ", 4) == 0 && line[4] != 'Q' && line[4] != 'f' && line[4] != 'q') {
+		printf("%s", line);     /* (cpuload's and touch_lat's lines in dmesg as well: read over rshell, 12-13) */
+	}
 }
 
 static bool

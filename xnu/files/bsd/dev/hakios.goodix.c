@@ -1178,6 +1178,9 @@ static struct {
 	uint32_t polls, reports, touches, bad, last_x, last_y;
 } seen;
 
+static uint64_t micros_now(void);
+static uint64_t finger_seen_at;         /* micros_now() of the last report with a finger in it */
+
 /* Which fingers were down in the last report, and where. */
 static struct {
 	bool down, seen;
@@ -1217,6 +1220,7 @@ goodix_report(const uint8_t *touches, uint32_t count)
 			y = 65535 - y;
 		}
 		contact[id].seen = true;
+		finger_seen_at = micros_now();
 		if (!contact[id].down) {
 			hakios_touch_post(HAKIOS_TOUCH_DOWN, id, x, y);
 		} else if (contact[id].x != x || contact[id].y != y) {
@@ -1236,6 +1240,14 @@ goodix_report(const uint8_t *touches, uint32_t count)
 }
 
 /* Read the report if there is one, and tell the chip it has been read. */
+static struct {
+	uint32_t failed, zero, retried, dumped, mended, dumped_raw;
+} zero_stats;
+static uint32_t touch_dump;
+static uint32_t touch_follow = 1;       /* boot-arg touch_follow=0: only the line and the idle look */
+static bool poll_line_low;              /* (this look was for the line, not the 80 ms one) */
+static uint32_t touch_retry_us = 0;     /* boot-arg touch_retry_us: a second look so long after a status of 0 (12-13: never found one) */
+
 static void
 goodix_poll(void)
 {
@@ -1246,7 +1258,48 @@ goodix_poll(void)
 	uint32_t count;
 
 	seen.polls++;
-	if (!goodix_read(touch_address, report, first) || report[0] == 0) {
+	if (!goodix_read(touch_address, report, first)) {
+		zero_stats.failed++;
+		return;
+	}
+	/*
+	 * mona (GT9916 on the serial engine, 12-13): the first bit after the dummy bytes -- the top bit of the status, the
+	 * "touch" flag 0x80 -- is often read as 0 (the headers' checksums add up only with it set: "00 02 00 00 00 00 82 00"
+	 * is 0x80 + 0x02 = 0x82). Nine reports in ten were thrown away as "nothing there": iOS got 8 positions a second
+	 * of a swipe. The header's checksum says which it was: the bit is put back only where that makes it right.
+	 */
+	if ((report[0] & 0x80) == 0 && !goodix_checksum_ok(report, 8)) {
+		report[0] |= 0x80;
+		if (goodix_checksum_ok(report, 8)) {
+			zero_stats.mended++;
+		} else {
+			report[0] &= 0x7f;
+		}
+	}
+	if (touch_dump != 0 && zero_stats.dumped_raw < touch_dump && poll_line_low) {
+		/* boot-arg touch_dump=N: the first N reports raw (12-13: what a swipe gives on mona) */
+		zero_stats.dumped_raw++;
+		printf("goodix: raw %02x %02x %02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x "
+		    "%02x %02x %02x %02x | %02x %02x\n", report[0], report[1], report[2], report[3], report[4], report[5], report[6],
+		    report[7], report[8], report[9], report[10], report[11], report[12], report[13], report[14], report[15], report[16],
+		    report[17], report[18], report[19], report[20], report[21], report[22], report[23], report[24], report[25]);
+	}
+	if (report[0] == 0 && touch_retry_us != 0) {
+		/* (mona 12-13: most reads while the line is low found no report: the data may follow the line by a moment) */
+		zero_stats.zero++;
+		if (zero_stats.dumped < 12) {
+			zero_stats.dumped++;
+			printf("goodix: line low, status 0: %02x %02x %02x %02x %02x %02x %02x %02x\n", report[0], report[1], report[2],
+			    report[3], report[4], report[5], report[6], report[7]);
+		}
+		delay_for_interval(touch_retry_us, NSEC_PER_USEC);
+		if (!goodix_read(touch_address, report, first)) {
+			zero_stats.failed++;
+			return;
+		}
+		zero_stats.retried += report[0] != 0;
+	}
+	if (report[0] == 0) {
 		return;
 	}
 	seen.reports++;
@@ -2011,7 +2064,12 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 	if (poll_us < 250 || poll_us > 100000) {
 		poll_us = 8000;
 	}
-	idle_looks = 80000 / poll_us;   /* a report read every 80 ms even with the line high, in case it is missed */
+	/*
+	 * A report read every 20 ms even with the line high, in case it is missed (was 80). And while a finger is on the glass
+	 * (a finger in a report less than 100 ms ago) every look reads: on mona (GT9916, 12-13) the line is a pulse too short
+	 * for a look every 4 ms to see, and a swipe reached iOS as a position every ~88 ms -- the old 80 ms look's.
+	 */
+	idle_looks = 20000 / poll_us;
 
 	tlmm = ml_io_map(hw->tlmm_phys, hw->tlmm_size);
 	gcc = ml_io_map(hw->gcc_phys, hw->gcc_size);
@@ -2062,14 +2120,16 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 		/* the interrupt line is low while a report waits; look anyway every 80 ms in case it is missed */
 		if (!gpio_get(hw->pin_int)) {
 			idle = 0;
+			poll_line_low = true;
 			chip_poll();
+			poll_line_low = false;
 			read_at = micros_now();
 			reads++;
 			reading += read_at - looked;
 			if (latency) {
 				hakios_tl("tl: c before %llu seen %llu read %llu\n", before, looked, read_at);
 			}
-		} else if (++idle >= idle_looks) {
+		} else if (++idle >= idle_looks || (touch_follow && micros_now() - finger_seen_at < 100000)) {
 			idle = 0;
 			chip_poll();
 			reads++;
@@ -2086,6 +2146,9 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 			    "interrupt line %s; a report takes %llu us to read; the line looked at every %u us, reports %s a second\n",
 			    chip_name(), seen.reports, seen.polls, seen.bad, seen.touches, seen.last_x, seen.last_y,
 			    gpio_get(hw->pin_int) ? "high" : "low", reads ? reading / reads : 0, poll_us, report_rate);
+			printf("%s: reads that failed %u, found status 0 %u, of those a report %u us later %u; touch flag put back "
+			    "by the checksum %u\n", chip_name(), zero_stats.failed, zero_stats.zero, touch_retry_us, zero_stats.retried,
+			    zero_stats.mended);
 		}
 		sleep_us(poll_us);
 	}
@@ -2101,6 +2164,9 @@ hakios_goodix_init(void)
 		return;
 	}
 	PE_parse_boot_argn("touch_flip", &flip, sizeof(flip));
+	PE_parse_boot_argn("touch_retry_us", &touch_retry_us, sizeof(touch_retry_us));
+	PE_parse_boot_argn("touch_dump", &touch_dump, sizeof(touch_dump));
+	PE_parse_boot_argn("touch_follow", &touch_follow, sizeof(touch_follow));
 	if (kernel_thread_start(goodix_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
