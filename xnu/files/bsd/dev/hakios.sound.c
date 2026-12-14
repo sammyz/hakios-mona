@@ -2761,6 +2761,9 @@ hakios_sound_dsp_up(void)
 		sample_bits = 16;       /* live sound (level 4) writes 16-bit periods of its own */
 	}
 	PE_parse_boot_argn("sound_below", &below, sizeof(below));
+	if (below > HAKIOS_AUDIO_BELOW_MOST) {
+		below = HAKIOS_AUDIO_BELOW_MOST;
+	}
 	PE_parse_boot_argn("sound_pause", &pause_ms, sizeof(pause_ms));
 	PE_parse_boot_argn("sound_guard_as", &guard_as, sizeof(guard_as));
 	PE_parse_boot_argn("sound_gain", &gain, sizeof(gain));
