@@ -30,6 +30,7 @@
 !/xnu-deps/
 !/prebuilt/
 !/wifi/
+!/hakios-metal/
 
 __pycache__/
 *~

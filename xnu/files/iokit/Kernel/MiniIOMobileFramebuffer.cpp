@@ -1908,7 +1908,20 @@ publishAccelerator(IOService * provider)
 	IOAcceleratorES * accelerator = OSTypeAlloc(IOAcceleratorES);
 
 	if (accelerator != NULL && accelerator->init() && accelerator->attach(provider)) {
+		uint32_t metal = 0;
+
 		accelerator->setName("sgx");
+		if (PE_parse_boot_argn("metal", &metal, sizeof(metal)) && metal != 0) {
+			char plugin_name[64] = "RedwoodMetal";
+			char plugin_class[64] = "RedwoodMetalDevice";
+
+			PE_parse_boot_argn("metal_name", plugin_name, sizeof(plugin_name));
+			PE_parse_boot_argn("metal_class", plugin_class, sizeof(plugin_class));
+			accelerator->setProperty("MetalPluginName", plugin_name);
+			accelerator->setProperty("MetalPluginClassName", plugin_class);
+			IOLog("MiniIOMobileFramebuffer: metal=%u: published MetalPluginName=%s, MetalPluginClassName=%s\n",
+			    metal, plugin_name, plugin_class);
+		}
 		accelerator->registerService();
 	}
 	OSSafeReleaseNULL(accelerator);
