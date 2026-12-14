@@ -18,9 +18,76 @@
 #include <mach/mach_types.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #include <sys/hakios.input.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
+
+/*
+ * The user space watchdog (boot-arg uwdt=SECONDS): a program of ours (rshell) writes to
+ * kern.hakios.uwdt_pet every few seconds; once it has done so, a silence of SECONDS restarts the
+ * phone (PSCI SYSTEM_RESET, iokit/Kernel/GenericARMPE.cpp). For a test run nobody is at the phone
+ * for: a user space that hangs -- the kernel still answering, the network shell not -- otherwise
+ * stays hung until somebody holds the buttons. The phone comes back in its own system, from where
+ * the computer sends it to fastboot.
+ */
+extern int PEHaltRestart(unsigned int type);
+#define UWDT_RESTART_CPU        1               /* kPERestartCPU */
+SYSCTL_DECL(_kern_hakios);
+static uint32_t uwdt_seconds;
+static _Atomic uint64_t uwdt_last;              /* mach_absolute_time() of the last pet, 0 before the first */
+
+static int
+uwdt_pet_sysctl SYSCTL_HANDLER_ARGS
+{
+	int value = 0, error = sysctl_handle_int(oidp, &value, 0, req);
+
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		os_atomic_store(&uwdt_last, mach_absolute_time(), relaxed);
+	}
+	return error;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, uwdt_pet, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,
+    uwdt_pet_sysctl, "I", "write anything: user space is alive (boot-arg uwdt=SECONDS)");
+
+static void
+uwdt_thread(void *arg __unused, wait_result_t wr __unused)
+{
+	for (;;) {
+		uint64_t last, ns;
+
+		delay_for_interval(5, NSEC_PER_SEC);
+		last = os_atomic_load(&uwdt_last, relaxed);
+		if (last == 0) {
+			continue;
+		}
+		absolutetime_to_nanoseconds(mach_absolute_time() - last, &ns);
+		if (ns > (uint64_t)uwdt_seconds * NSEC_PER_SEC) {
+			printf("uwdt: no word from user space for %llu s: restarting\n", ns / NSEC_PER_SEC);
+			delay_for_interval(500, NSEC_PER_MSEC);
+			PEHaltRestart(UWDT_RESTART_CPU);
+			os_atomic_store(&uwdt_last, 0, relaxed);        /* (refused: wait for the next pet) */
+		}
+	}
+}
+
+static void
+uwdt_start(void)
+{
+	thread_t thread;
+
+	if (!PE_parse_boot_argn("uwdt", &uwdt_seconds, sizeof(uwdt_seconds)) || uwdt_seconds == 0) {
+		return;
+	}
+	if (uwdt_seconds < 30) {
+		uwdt_seconds = 30;
+	}
+	if (kernel_thread_start(uwdt_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+		printf("uwdt: on: a restart after %u s without a pet (kern.hakios.uwdt_pet)\n", uwdt_seconds);
+	}
+}
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
@@ -54,14 +121,22 @@ tell(const char *format, ...)
 	}
 }
 
-#define EPSS_PHYS               0x18591000UL    /* three groups ("domains") of 0x1000: small cores, big, biggest */
 #define EPSS_DOMAIN_SIZE        0x1000UL
-#define EPSS_DOMAINS            3
+#define EPSS_MAX_DOMAINS        3
 #define EPSS_FREQ_TABLE         0x100           /* a word per row: [31:30] clock source, [7:0] multiple of 19.2 MHz */
 #define EPSS_TABLE_ROWS         40
 #define EPSS_PERF_STATE         0x320           /* the row that is wanted */
 #define XO_KHZ                  19200
 #define ALTERNATE_KHZ           300000          /* source 0: a fixed 300 MHz */
+
+static bool cpufreq_is_mona;
+static vm_offset_t epss_phys = 0x18591000UL;
+static uint32_t epss_domains = 3;
+static vm_offset_t rsc_phys = 0x18220000UL;
+uint32_t hakios_cpufreq_mhz[EPSS_MAX_DOMAINS];
+uint32_t hakios_cpufreq_hw[EPSS_MAX_DOMAINS];
+uint32_t hakios_cpufreq_spd_before, hakios_cpufreq_spd_after;
+bool hakios_ddr_voted_ok;
 
 /* How fast a simple loop runs, in thousands of iterations per millisecond. */
 static uint32_t
@@ -83,29 +158,193 @@ domain_of(uint32_t phys_id)
 {
 	uint32_t core = (phys_id >> 8) & 0xff;
 
+	if (cpufreq_is_mona) {
+		return core < 4 ? 0 : 1;
+	}
 	return core < 4 ? 0 : core < 7 ? 1 : 2;
+}
+
+/* What the governor (below) needs of each group: its registers, its table, its cores */
+static struct {
+	vm_offset_t base;
+	uint32_t rows, khz[EPSS_TABLE_ROWS], cores, row, top;
+	bool per_core;
+} gov_domain[EPSS_MAX_DOMAINS];
+
+static void
+set_row(uint32_t domain, uint32_t row)
+{
+	vm_offset_t base = gov_domain[domain].base;
+
+	*(volatile uint32_t *)(base + EPSS_PERF_STATE) = row;
+	if (gov_domain[domain].per_core) {
+		for (uint32_t i = 1; i < gov_domain[domain].cores; i++) {
+			*(volatile uint32_t *)(base + EPSS_PERF_STATE + 4 * i) = row;
+		}
+	}
+	gov_domain[domain].row = row;
+	hakios_cpufreq_mhz[domain] = gov_domain[domain].khz[row] / 1000;
+}
+
+/*
+ * The governor (on with cpufreq=1; boot-arg cpugov=0: every group stays at its top row, as before).
+ * Every GOV_EVERY_MS: for each group, the busiest of its cores in that time (from the cores' idle
+ * times); the slowest row that would have had it GOV_TARGET_PCT busy, or the top row at once when it
+ * was GOV_UP_PCT busy or more. A phone left at its fastest all the time only gets hot.
+ */
+#define GOV_EVERY_MS    40
+#define GOV_TARGET_PCT  45      /* (was 70: the UI's bursts left both clusters at 691 MHz -- agy GPU review) */
+#define GOV_UP_PCT      70
+
+static uint32_t gov_changes, gov_boosts;
+
+/*
+ * The animation boost (boot-arg cpuboost=0: none): while frames come one after the other (the framebuffer
+ * calls hakios_cpufreq_boost() for a swap that follows the one before within 50 ms), every group is held at
+ * its top row, so a scroll or an animation does not start on cores at 691 MHz and wait 40 ms for the
+ * governor to notice. The trickle of 2-3 frames a second of an idle screen does not set it off.
+ */
+static uint32_t gov_boost_on = 1;
+static _Atomic uint64_t gov_boost_until;        /* mach_absolute_time() */
+
+void
+hakios_cpufreq_boost(uint32_t ms)
+{
+	uint64_t until;
+
+	if (!gov_boost_on) {
+		return;
+	}
+	nanoseconds_to_absolutetime((uint64_t)ms * NSEC_PER_MSEC, &until);
+	until += mach_absolute_time();
+	if (until > os_atomic_load(&gov_boost_until, relaxed)) {
+		os_atomic_store(&gov_boost_until, until, relaxed);
+	}
+}
+
+static void
+gov_thread(void *arg __unused, wait_result_t wr __unused)
+{
+	const ml_topology_info_t *topology = ml_get_topology_info();
+	uint64_t idle_before[MAX_CPUS] = { 0 }, then = mach_absolute_time();
+	uint64_t report_at = then;
+
+	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
+		ml_cpu_idle_time((int)i, &idle_before[i]);
+	}
+	for (;;) {
+		uint32_t busiest[EPSS_MAX_DOMAINS] = { 0 };
+		uint64_t now;
+
+		delay_for_interval(GOV_EVERY_MS, NSEC_PER_MSEC);
+		now = mach_absolute_time();
+		for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
+			uint64_t idle = 0, busy;
+			uint32_t d = domain_of(topology->cpus[i].phys_id);
+
+			if (!ml_cpu_idle_time((int)i, &idle) || d >= epss_domains) {
+				continue;
+			}
+			busy = (now - then) > (idle - idle_before[i]) ? (now - then) - (idle - idle_before[i]) : 0;
+			idle_before[i] = idle;
+			busiest[d] = MAX(busiest[d], (uint32_t)(100 * busy / (now - then)));
+		}
+		then = now;
+		bool boosted = now < os_atomic_load(&gov_boost_until, relaxed);
+		static bool was_boosted;
+
+		gov_boosts += boosted && !was_boosted;
+		was_boosted = boosted;
+		for (uint32_t d = 0; d < epss_domains; d++) {
+			uint32_t rows = gov_domain[d].rows, top = gov_domain[d].top, want = top;
+
+			if (gov_domain[d].base == 0 || rows == 0) {
+				continue;
+			}
+			if (busiest[d] < GOV_UP_PCT && !boosted) {
+				/* the slowest row fast enough to have made it GOV_TARGET_PCT busy (the table rises row by row) */
+				uint64_t need = (uint64_t)gov_domain[d].khz[gov_domain[d].row] * busiest[d] / GOV_TARGET_PCT;
+
+				for (want = 0; want < top && gov_domain[d].khz[want] < need; want++) {
+				}
+				/* down one row a tick at most: a bursty 60 fps UI must not plunge to the lowest speed between frames */
+				if (want + 1 < gov_domain[d].row) {
+					want = gov_domain[d].row - 1;
+				}
+			}
+			if (want != gov_domain[d].row) {
+				set_row(d, want);
+				gov_changes++;
+			}
+		}
+		uint64_t ns;
+		absolutetime_to_nanoseconds(now - report_at, &ns);
+		if (ns >= 60ULL * NSEC_PER_SEC) {
+			report_at = now;
+			printf("cpufreq: governor: %u MHz and %u MHz now, %u changes so far, %u animation boosts\n",
+			    hakios_cpufreq_mhz[0], epss_domains > 1 ? hakios_cpufreq_mhz[1] : 0, gov_changes, gov_boosts);
+		}
+	}
+}
+
+static void
+gov_start(void)
+{
+	uint32_t on = 1;
+	thread_t thread;
+
+	PE_parse_boot_argn("cpugov", &on, sizeof(on));
+	PE_parse_boot_argn("cpuboost", &gov_boost_on, sizeof(gov_boost_on));
+	if (on == 0) {
+		return;
+	}
+	if (kernel_thread_start(gov_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+		printf("cpufreq: governor on (every %u ms, aiming at %u%% busy)\n", GOV_EVERY_MS, GOV_TARGET_PCT);
+	}
 }
 
 static void
 raise_domain(uint32_t domain, uint32_t cores)
 {
-	uint32_t top = 0, top_khz = 0, was;
+	uint32_t top = 0, top_khz = 0, prev_entry = 0, was;
 	vm_offset_t base;
 
-	base = ml_io_map(EPSS_PHYS + domain * EPSS_DOMAIN_SIZE, EPSS_DOMAIN_SIZE);
+	base = ml_io_map(epss_phys + domain * EPSS_DOMAIN_SIZE, EPSS_DOMAIN_SIZE);
 	for (uint32_t row = 0; row < EPSS_TABLE_ROWS; row++) {
 		uint32_t entry = *(volatile uint32_t *)(base + EPSS_FREQ_TABLE + 4 * row);
 		uint32_t khz = (entry >> 30) ? XO_KHZ * (entry & 0xff) : ALTERNATE_KHZ;
 
-		if (row > 0 && khz <= top_khz) {
+		if (row > 0 && (entry == 0 || entry == prev_entry)) {
 			break;                  /* the table ends by repeating its last row */
 		}
-		top = row;
-		top_khz = khz;
+		prev_entry = entry;
+		if (domain < EPSS_MAX_DOMAINS) {
+			gov_domain[domain].khz[row] = khz;
+			gov_domain[domain].rows = row + 1;
+		}
+		if (khz > top_khz) {
+			top = row;
+			top_khz = khz;
+		}
 	}
 	was = *(volatile uint32_t *)(base + EPSS_PERF_STATE);
 	*(volatile uint32_t *)(base + EPSS_PERF_STATE) = top;
+	if (*(volatile uint32_t *)(base + 0xb0) & 1u) {
+		for (uint32_t i = 1; i < cores; i++) {
+			*(volatile uint32_t *)(base + EPSS_PERF_STATE + 4 * i) = top;
+		}
+	}
 	delay_for_interval(20, NSEC_PER_MSEC);
+	if (domain < EPSS_MAX_DOMAINS) {
+		gov_domain[domain].base = base;
+		gov_domain[domain].cores = cores;
+		gov_domain[domain].row = top;
+		gov_domain[domain].top = top;
+		gov_domain[domain].per_core = (*(volatile uint32_t *)(base + 0xb0) & 1u) != 0;
+		hakios_cpufreq_mhz[domain] = top_khz / 1000;
+		hakios_cpufreq_hw[domain] = *(volatile uint32_t *)(base + 0x20);
+	}
 	tell("cpufreq: group %u (%u of our cores): row %u -> %u of the frequency table, %u MHz\n", domain, cores, was, top,
 	    top_khz / 1000);
 }
@@ -378,7 +617,6 @@ ddr_look(void)
  * each (sc7280's qcom,tcs-config): every command with an address, and which of them go to the BCMs
  * above -- the bandwidth it asked for, and that is in force whenever the processors are awake.
  */
-#define RSC_PHYS                0x18220000UL
 #define RSC_SIZE                0x10000UL
 #define RSC_TCS(n, reg)         (0xd00 + 0x2a0 * (n) + (reg))
 #define RSC_TCS_COUNT           9
@@ -387,7 +625,7 @@ ddr_look(void)
 static void
 ddr_slots(void)
 {
-	vm_offset_t rsc = ml_io_map(RSC_PHYS, RSC_SIZE);
+	vm_offset_t rsc = ml_io_map(rsc_phys, RSC_SIZE);
 
 	for (unsigned t = 0; t < RSC_TCS_COUNT; t++) {
 		uint32_t enabled = *(volatile uint32_t *)(rsc + RSC_TCS(t, 0x1c));
@@ -528,8 +766,9 @@ ddr_raise(void)
 		tell("ddr: no vote (MC0 %#x, SH0 %#x, ACV %#x, vote %u)\n", ddr_mc0, ddr_sh0, ddr_acv, vote);
 		return;
 	}
-	ddr_rsc = ml_io_map(RSC_PHYS, RSC_SIZE);
+	ddr_rsc = ml_io_map(rsc_phys, RSC_SIZE);
 	ddr_voted = ddr_vote(vote);
+	hakios_ddr_voted_ok = ddr_voted;
 	tell("ddr: memory bandwidth vote %u on MC0 (%#x) and SH0 (%#x)%s\n", vote, ddr_mc0, ddr_sh0, ddr_voted ? "" : ": FAILED");
 }
 
@@ -558,9 +797,22 @@ void
 hakios_cpufreq_init(void)
 {
 	const ml_topology_info_t *topology = ml_get_topology_info();
-	uint32_t enabled = 0, cores[EPSS_DOMAINS] = { 0 }, before, here;
+	uint32_t enabled = 0, cores[EPSS_MAX_DOMAINS] = { 0 }, before, here;
+	DTEntry entry;
+	void const *prop;
+	unsigned int prop_size;
+
+	if (SecureDTLookupEntry(NULL, "/arm-io", &entry) == kSuccess &&
+	    SecureDTGetProperty(entry, "device_type", &prop, &prop_size) == kSuccess &&
+	    prop_size >= 4 && strncmp((const char *)prop, "mona", 4) == 0) {
+		cpufreq_is_mona = true;
+		epss_phys = 0x17d91000UL;
+		epss_domains = 2;
+		rsc_phys = 0x17a20000UL;
+	}
 
 	load_start();
+	uwdt_start();
 	enabled = 2;
 	PE_parse_boot_argn("ddr", &enabled, sizeof(enabled));
 	if (enabled == 1) {
@@ -574,17 +826,24 @@ hakios_cpufreq_init(void)
 		return;
 	}
 	for (unsigned int i = 0; i < topology->num_cpus; i++) {
-		cores[domain_of(topology->cpus[i].phys_id)]++;
+		uint32_t d = domain_of(topology->cpus[i].phys_id);
+
+		if (d < epss_domains) {
+			cores[d]++;
+		}
 	}
 	/* (whichever core this thread happens to be on, and stays on or not: it only goes to the log) */
 	here = (uint32_t)(__builtin_arm_rsr64("MPIDR_EL1") >> 8) & 0xff;
 	before = loop_speed();
-	for (uint32_t domain = 0; domain < EPSS_DOMAINS; domain++) {
+	for (uint32_t domain = 0; domain < epss_domains; domain++) {
 		if (cores[domain] != 0) {
 			raise_domain(domain, cores[domain]);
 		}
 	}
-	printf("cpufreq: on core %u a loop ran at %u, now at %u\n", here, before, loop_speed());
+	hakios_cpufreq_spd_before = before;
+	hakios_cpufreq_spd_after = loop_speed();
+	printf("cpufreq: on core %u a loop ran at %u, now at %u\n", here, before, hakios_cpufreq_spd_after);
+	gov_start();
 	if (PE_parse_boot_argn("membench", &enabled, sizeof(enabled)) && enabled == 1) {
 		memory_bench();
 	} else if (enabled == 2) {

@@ -65,6 +65,7 @@ void hakios_camera_quiesce(void);      /* whatever of them was switched on, off:
  * Android's driver sets them up, from Android's own configuration file (see there).
  */
 bool hakios_speaker_prepare(const uint8_t *acf, uint64_t size);       /* found, reset, configured: powered down, muted */
+bool hakios_speaker_look(const uint8_t *acf, uint64_t size, uint32_t stage); /* sound_spkr_stage 2/3: pins (and chip IDs), nothing written */
 bool hakios_speaker_start(void);       /* powered up and unmuted at the lowest volume: only while the I2S clock runs */
 bool hakios_speaker_volume(uint32_t below, uint32_t step_ms); /* below Android's level, in eighths of a dB; 6 dB a step */
 bool hakios_speaker_healthy(void);     /* no fault reported; on one, both are powered down at once */
@@ -72,6 +73,9 @@ void hakios_speaker_stop(void);        /* faded out, muted, powered down, in And
 void hakios_speaker_quiesce(void);     /* powered down at once, without sleeping: on a panic's way out */
 /* the amplifiers' own temperature and battery voltage read (every second while they play): the reduction they call for */
 uint32_t hakios_speaker_monitor(bool tell);
+void hakios_speaker_regs(const char *when);
+void hakios_speaker_regs_more(const char *when);    /* 0x10..0x16, 0x50..0x57, 0x24..0x28 twice */
+void hakios_speaker_regs_all(const char *when);      /* registers 0x01..0x0f and the sense data, said */
 
 /*
  * The speakers' guard (bsd/dev/hakios.guard.c): what the samples go through in the feeder on their

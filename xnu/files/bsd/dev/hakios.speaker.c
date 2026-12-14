@@ -74,8 +74,55 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
 extern void loader_log_putc(char c);
+extern bool hakios_adsp_is_mona(void);
 
-static vm_offset_t tlmm, gcc, cmd_db;
+struct speaker_hw {
+	const char *name;
+	unsigned pin_sda, pin_scl;
+	unsigned irq_35, irq_34;
+	vm_size_t gcc_size;
+	bool has_tlmm_i2s;
+};
+
+static const struct speaker_hw speaker_redwood = {
+	.name = "redwood",
+	.pin_sda = 12,
+	.pin_scl = 13,
+	.irq_35 = 102,
+	.irq_34 = 45,
+	.gcc_size = 0x60000UL,
+	.has_tlmm_i2s = true,
+};
+
+/*
+ * mona (live.nodes.json):
+ *   i2c@988000 (qupv3_se2_i2c_pins): gpio24 = SDA, gpio25 = SCL
+ *   aw882xx_smartpa@35: sound-channel = 0, irq-gpio = 105
+ *   aw882xx_smartpa@34: sound-channel = 1, irq-gpio = 104
+ *   I2S (quin_mi2s_pinctrl) is on lpi_pinctrl@3440000 GPIOs 6..9, not main TLMM.
+ */
+static const struct speaker_hw speaker_mona = {
+	.name = "mona",
+	.pin_sda = 24,
+	.pin_scl = 25,
+	.irq_35 = 105,
+	.irq_34 = 104,
+	.gcc_size = 0x80000UL,
+	.has_tlmm_i2s = false,
+};
+
+static const struct speaker_hw *hw = &speaker_redwood;
+
+static void
+speaker_select_hw(void)
+{
+	if (hakios_adsp_is_mona()) {
+		hw = &speaker_mona;
+	}
+}
+
+static vm_offset_t tlmm, cmd_db;
+static bool i2c_pins_ours(void);
 static uint32_t probe_level;
 static bool leaving;                    /* on a panic's way out: nothing sleeps, nothing is said but to the loader */
 
@@ -89,14 +136,33 @@ say(const char *format, ...)
 	va_list list;
 	int length;
 
+	static uint32_t to_loader = 0xffffffff;
+
 	va_start(list, format);
 	length = vsnprintf(line, sizeof(line), format, list);
 	va_end(list);
-	for (const char *c = line; *c != 0; c++) {
+	/* speaker_loader=1: every line to the loader's log too (it was always so, and each character there
+	 * is taken with interrupts masked: a suspect for the endless scrolling the probe gave on mona) */
+	if (to_loader == 0xffffffff) {
+		to_loader = 0;
+		PE_parse_boot_argn("speaker_loader", &to_loader, sizeof(to_loader));
+	}
+	for (const char *c = line; to_loader && *c != 0; c++) {
 		loader_log_putc(*c);
 	}
 	if (!leaving) {
+		static uint32_t slow_ms = 0xffffffff;
+
 		printf("%s", line);
+		/* speaker_slow=MS: a pause after each line, so that a reader of the log over the network sees the last
+		 * line before a hang (the amplifiers' probe stops the whole kernel somewhere) */
+		if (slow_ms == 0xffffffff) {
+			slow_ms = 0;
+			PE_parse_boot_argn("speaker_slow", &slow_ms, sizeof(slow_ms));
+		}
+		if (slow_ms) {
+			delay_for_interval(slow_ms, NSEC_PER_MSEC);
+		}
 	}
 	return length;
 }
@@ -144,28 +210,34 @@ wait_ms(uint32_t ms)
 #define CFG_PULL_UP             3
 #define CFG_OUTPUT              (1u << 9)
 
-#define PIN_SDA                 12      /* the serial engine's first pin is the data line, the second the clock */
-#define PIN_SCL                 13
+#define PIN_SDA                 (hw->pin_sda)   /* the serial engine's first pin is the data line, the second the clock */
+#define PIN_SCL                 (hw->pin_scl)
 
-static const struct {
-	unsigned pin;
-	const char *what;
-} pins[] = {
-	{ 12, "I2C data" }, { 13, "I2C clock" }, { 97, "MI2S 0 bit clock" }, { 100, "MI2S 0 word select" },
-	{ 98, "MI2S 0 data 0" }, { 99, "MI2S 0 data 1" }, { 102, "the amplifier 0x35's interrupt" },
-	{ 45, "the amplifier 0x34's interrupt" },
-};
+static void
+show_pin(unsigned pin, const char *what)
+{
+	uint32_t cfg = rd(GPIO_CFG(pin)), io = rd(GPIO_IO(pin));
+
+	say("speaker: gpio%u (%s): function %u, pull %u, %u mA, %s, reads %u\n", pin, what,
+	    (cfg >> 2) & 15, cfg & 3, (((cfg >> 6) & 7) + 1) * 2, (cfg & CFG_OUTPUT) ? (io & 2 ? "drives high" : "drives low") :
+	    "input", io & 1);
+}
 
 static void
 show_pins(void)
 {
-	for (unsigned i = 0; i < sizeof(pins) / sizeof(pins[0]); i++) {
-		uint32_t cfg = rd(GPIO_CFG(pins[i].pin)), io = rd(GPIO_IO(pins[i].pin));
-
-		say("speaker: gpio%u (%s): function %u, pull %u, %u mA, %s, reads %u\n", pins[i].pin, pins[i].what,
-		    (cfg >> 2) & 15, cfg & 3, (((cfg >> 6) & 7) + 1) * 2, (cfg & CFG_OUTPUT) ? (io & 2 ? "drives high" : "drives low") :
-		    "input", io & 1);
+	show_pin(hw->pin_sda, "I2C data");
+	show_pin(hw->pin_scl, "I2C clock");
+	if (hw->has_tlmm_i2s) {
+		show_pin(97, "MI2S 0 bit clock");
+		show_pin(100, "MI2S 0 word select");
+		show_pin(98, "MI2S 0 data 0");
+		show_pin(99, "MI2S 0 data 1");
+	} else {
+		say("speaker: mona: Quinary MI2S pins are on LPI TLMM (0x03440000 gpios 6..9), not main TLMM\n");
 	}
+	show_pin(hw->irq_35, "the amplifier 0x35's interrupt");
+	show_pin(hw->irq_34, "the amplifier 0x34's interrupt");
 }
 
 /* ---- I2C by hand ----------------------------------------------------------------------------------- */
@@ -180,8 +252,12 @@ half_bit(void)
 static void
 line(unsigned pin, bool high)
 {
+	/* egpio_enable (bit 12) kept where egpio_present (bit 11) says so, as hakios.goodix.c and .wifi.c do on mona:
+	 * clearing it hands the pin to the other domain (a suspect for the hang with speaker_probe=2 / sound=3) */
+	uint32_t keep = (rd(GPIO_CFG(pin)) & (1u << 11)) ? (1u << 12) : 0;
+
 	wr(GPIO_IO(pin), 0);
-	wr(GPIO_CFG(pin), CFG_PULL_UP | (high ? 0 : CFG_OUTPUT));
+	wr(GPIO_CFG(pin), keep | CFG_PULL_UP | (high ? 0 : CFG_OUTPUT));
 }
 
 static bool
@@ -664,8 +740,17 @@ put(struct amplifier *a, uint8_t reg, uint16_t value)
 		power_down_now("a register could not be read back");
 		return false;
 	}
-	say("speaker: the amplifier %s: %#04x <- %#06x, reads %#06x%s\n", a->where, reg, value, after, after == value ? "" :
-	    ": NOT AS WRITTEN");
+	/* speaker_loud=1: every register as it is written; otherwise only what goes wrong */
+	static uint32_t loud = 0xffffffff;
+
+	if (loud == 0xffffffff) {
+		loud = 0;
+		PE_parse_boot_argn("speaker_loud", &loud, sizeof(loud));
+	}
+	if (loud || after != value) {
+		say("speaker: the amplifier %s: %#04x <- %#06x, reads %#06x%s\n", a->where, reg, value, after, after == value ? "" :
+		    ": NOT AS WRITTEN");
+	}
 	if (after != value) {
 		power_down_now("a register did not read back as written");
 		return false;
@@ -729,12 +814,19 @@ faulty(struct amplifier *a, uint16_t *status)
 bool
 hakios_speaker_prepare(const uint8_t *acf, uint64_t size)
 {
+	speaker_select_hw();
 	if (tlmm == 0) {
 		tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
+	}
+	if (tlmm == 0) {
+		return false;
 	}
 	broken = false;
 	say("speaker: the amplifiers are prepared as Android's driver prepares them; the I2C pins as found:\n");
 	show_pins();
+	if (!i2c_pins_ours()) {
+		return false;
+	}
 	if (!acf_profiles(acf, size)) {
 		return false;
 	}
@@ -811,8 +903,73 @@ hakios_speaker_prepare(const uint8_t *acf, uint64_t size)
 		if (!put(a, AW_VSNTM1, vcalb) || !set_volume(a, VOLUME_LOWEST)) {
 			return false;
 		}
+		/*
+		 * speaker_poke=0xRRVVVV (and speaker_poke2=): register RR <- VVVV after the profile, on both amplifiers.
+		 * Android's driver leaves 0x61 (BSTCTRL2) at 0xa96c where the profile has 0x996c -- the one control
+		 * register that differed between Android playing and ours (2026-12-06)
+		 */
+		{
+			static const char *const pokes[] = { "speaker_poke", "speaker_poke2" };
+
+			for (unsigned k = 0; k < 2; k++) {
+				uint32_t poke = 0;
+
+				if (PE_parse_boot_argn(pokes[k], &poke, sizeof(poke)) && poke != 0 && (poke >> 16) < 0x80 &&
+				    (poke >> 16) != AW_ID && (poke >> 16) != AW_SYSCTRL) {
+					say("speaker: the amplifier %s: %s: %#04x <- %#06x\n", a->where, pokes[k], poke >> 16, poke & 0xffff);
+					if (!put(a, (uint8_t)(poke >> 16), (uint16_t)poke)) {
+						return false;
+					}
+				}
+			}
+		}
 	}
 	say("speaker: BOTH AMPLIFIERS ARE CONFIGURED as Android's Music profile has them: powered down, muted, at the lowest volume\n");
+	return true;
+}
+
+/*
+ * sound_spkr_stage=2: the TLMM mapped, the I2C and interrupt pins read, the file's profiles parsed -- nothing
+ * written, no I2C. =3: and the two chip IDs read over I2C (the pins driven, nothing written to the chips).
+ * Each a step further into hakios_speaker_prepare(), to find the one that resets the phone.
+ */
+bool
+hakios_speaker_look(const uint8_t *acf, uint64_t size, uint32_t stage)
+{
+	static const unsigned order[] = { 24, 25, 104, 105 };
+
+	speaker_select_hw();
+	say("speaker: stage %u: next: map the TLMM (%#lx, %#lx bytes)\n", stage, TLMM_PHYS, TLMM_SIZE);
+	if (tlmm == 0) {
+		tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
+	}
+	if (tlmm == 0) {
+		return false;
+	}
+	/* one pin at a time, said BEFORE it is read: with speaker_slow=MS the last line before a hang names it */
+	for (unsigned i = 0; i < sizeof(order) / sizeof(order[0]); i++) {
+		say("speaker: stage %u: next: read gpio%u's registers at %#lx\n", stage, order[i], TLMM_PHYS + 0x1000UL * order[i]);
+		show_pin(order[i], "as found");
+	}
+	say("speaker: stage %u: next: whose the I2C pins are\n", stage);
+	if (!i2c_pins_ours()) {
+		return false;
+	}
+	say("speaker: stage %u: next: the profiles of aw882xx_acf.bin (%llu bytes)\n", stage, size);
+	if (!acf_profiles(acf, size)) {
+		return false;
+	}
+	say("speaker: stage %u: pins read, profiles parsed%s\n", stage, stage >= 3 ? "; next the chip IDs over I2C" : "; nothing more");
+	if (stage >= 3) {
+		for (unsigned i = 0; i < 2; i++) {
+			uint16_t id = 0;
+
+			if (get(&amplifiers[i], AW_ID, &id)) {
+				say("speaker: stage 3: the amplifier %s: chip ID %#06x, %s\n", amplifiers[i].where, id, amplifier_name(id));
+			}
+		}
+		say("speaker: stage 3: I2C reads done\n");
+	}
 	return true;
 }
 
@@ -892,6 +1049,10 @@ hakios_speaker_volume(uint32_t below, uint32_t step_ms)
 {
 	uint16_t status;
 
+	/* (`below' as far as the quietest step at most: a larger one wrapped the sum below, and the fade never ended) */
+	if (below > VOLUME_LOWEST) {
+		below = VOLUME_LOWEST;
+	}
 	for (unsigned i = 0; i < 2; i++) {
 		struct amplifier *a = &amplifiers[i];
 		uint32_t target = a->volume_at + below;
@@ -905,8 +1066,9 @@ hakios_speaker_volume(uint32_t below, uint32_t step_ms)
 		say("speaker: the amplifier %s: the volume to -%u.%03u dB (Android's level less %u.%03u dB), 6 dB a step every %u ms\n",
 		    a->where, target / 8, target % 8 * 125, (target - a->volume_at) / 8, (target - a->volume_at) % 8 * 125, step_ms);
 	}
-	/* both together, a step every step_ms, the status looked at after every step */
-	for (;;) {
+	/* both together, a step every step_ms, the status looked at after every step; never more steps than the
+	 * whole range holds (a target set_volume() will not reach -- under Android's level -- ends it too) */
+	for (uint32_t steps = 0; steps <= VOLUME_LOWEST / VOLUME_STEP + 2; steps++) {
 		bool moved = false;
 
 		for (unsigned i = 0; i < 2; i++) {
@@ -923,6 +1085,9 @@ hakios_speaker_volume(uint32_t below, uint32_t step_ms)
 			    (target - a->volume > VOLUME_STEP ? a->volume + VOLUME_STEP : target);
 			if (!set_volume(a, (uint16_t)next)) {
 				return false;
+			}
+			if (a->volume != next) {
+				continue;               /* (clamped by set_volume: as far as it goes) */
 			}
 			/* (a slow fade looks at the status after every step, a quick one once it is over) */
 			if (step_ms >= 10 && faulty(a, &status)) {
@@ -1029,6 +1194,95 @@ hakios_speaker_monitor(bool tell)
 	return wanted;
 }
 
+/* the amplifiers' registers 0x01..0x0f and the sense data, said in one line each: what they are set to while they play */
+void
+hakios_speaker_regs(const char *when)
+{
+	for (unsigned i = 0; i < 2; i++) {
+		struct amplifier *a = &amplifiers[i];
+		char line[260];
+		int n = 0;
+
+		if (broken || !a->started) {
+			continue;
+		}
+		for (unsigned r = 0x01; r <= 0x0f && n < (int)sizeof(line) - 8; r++) {
+			uint16_t v = 0;
+
+			(void)get(a, (uint8_t)r, &v);
+			n += snprintf(line + n, sizeof(line) - n, " %04x", v);
+		}
+		for (unsigned r = 0x20; r <= 0x2b && n < (int)sizeof(line) - 8; r++) {   /* 0x28 bits 13-14: audio arrives (seen under Android) */
+			uint16_t v = 0;
+
+			(void)get(a, (uint8_t)r, &v);
+			n += snprintf(line + n, sizeof(line) - n, "%s%04x", r == 0x20 ? " | 20..2b:" : " ", v);
+		}
+		say("speaker: regs %s %s: 01..0f:%s\n", when, a->where, line);
+	}
+}
+
+/*
+ * The rest of what Android's dump has and ours did not: 0x10..0x16 and 0x50..0x57 (once), then 0x24..0x28 (the
+ * sense data, I2SINT, I2SCAPCNT, ANASTA1) read twice back to back -- a latched flag reads differently the second
+ * time, a fault that keeps coming back does not. Short: the tone's periods are fed from the same thread.
+ */
+void
+hakios_speaker_regs_more(const char *when)
+{
+	static const uint8_t once[] = { 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57 };
+
+	for (unsigned i = 0; i < 2; i++) {
+		struct amplifier *a = &amplifiers[i];
+		char line[200];
+		int n = 0;
+
+		if (broken || !a->started) {
+			continue;
+		}
+		for (unsigned k = 0; k < sizeof(once); k++) {
+			uint16_t v = 0;
+
+			(void)get(a, once[k], &v);
+			n += snprintf(line + n, sizeof(line) - n, "%s%04x", k == 0 ? "10..16:" : k == 7 ? " | 50..57:" : " ", v);
+		}
+		for (unsigned pass = 0; pass < 2; pass++) {
+			for (unsigned r = 0x24; r <= 0x28; r++) {
+				uint16_t v = 0;
+
+				(void)get(a, (uint8_t)r, &v);
+				n += snprintf(line + n, sizeof(line) - n, "%s%04x", r == 0x24 ? (pass ? " | again:" : " | 24..28:") : " ", v);
+			}
+		}
+		say("speaker: more %s %s: %s\n", when, a->where, line);
+	}
+}
+
+/* every register, 0x00..0x7f, 16 a line: to set beside Android's /sys/bus/i2c/devices/1-00NN/reg while it plays */
+void
+hakios_speaker_regs_all(const char *when)
+{
+	for (unsigned i = 0; i < 2; i++) {
+		struct amplifier *a = &amplifiers[i];
+
+		if (broken || !a->started) {
+			continue;
+		}
+		for (unsigned row = 0; row < 0x80; row += 16) {
+			char line[100];
+			int n = 0;
+
+			for (unsigned r = row; r < row + 16; r++) {
+				uint16_t v = 0;
+
+				(void)get(a, (uint8_t)r, &v);
+				n += snprintf(line + n, sizeof(line) - n, " %04x", v);
+			}
+			say("speaker: all %s %s %02x:%s\n", when, a->where, row, line);
+		}
+	}
+}
+
 void
 hakios_speaker_stop(void)
 {
@@ -1045,7 +1299,7 @@ hakios_speaker_stop(void)
 		if (!sysctrl(a, SYSCTRL_ULS_HMUTE, true)) {
 			return;
 		}
-		while (a->volume < VOLUME_LOWEST) {
+		for (uint32_t steps = 0; a->volume < VOLUME_LOWEST && steps <= VOLUME_LOWEST / VOLUME_STEP + 2; steps++) {
 			if (!set_volume(a, (uint16_t)(a->volume + VOLUME_STEP > VOLUME_LOWEST ? VOLUME_LOWEST : a->volume +
 			    VOLUME_STEP))) {
 				return;
@@ -1081,6 +1335,36 @@ hakios_speaker_quiesce(void)
 
 /* ---- speaker_probe=N: a look ------------------------------------------------------------------------ */
 
+/*
+ * Whether the I2C pins may be driven from here. On mona the bus (i2c@988000) is qcom,shared: TLMM's
+ * bit 11 (egpio_present) says another execution environment can own the pin, and then bit 12
+ * (egpio_enable) says whether it is ours (1) or the other one's (0) -- pinctrl-msm.c. Driving a pin
+ * that is the other one's is the likeliest way the probe stopped the kernel; so it is not done, unless
+ * speaker_force_gpio=1. Said once, either way.
+ */
+static bool
+i2c_pins_ours(void)
+{
+	uint32_t force = 0, sda = rd(GPIO_CFG(PIN_SDA)), scl = rd(GPIO_CFG(PIN_SCL));
+	bool ours = true;
+
+	PE_parse_boot_argn("speaker_force_gpio", &force, sizeof(force));
+	for (unsigned i = 0; i < 2; i++) {
+		uint32_t cfg = i ? scl : sda;
+
+		say("speaker: gpio%u: cfg %#x: egpio %s, %s\n", i ? PIN_SCL : PIN_SDA, cfg,
+		    (cfg & (1u << 11)) ? "present" : "not present", (cfg & (1u << 11)) ? ((cfg & (1u << 12)) ? "ours" : "THE OTHER SIDE'S") : "ours");
+		if ((cfg & (1u << 11)) && !(cfg & (1u << 12))) {
+			ours = false;
+		}
+	}
+	if (!ours && !force) {
+		say("speaker: the I2C pins are not this processor's: the amplifiers are not asked (speaker_force_gpio=1 to)\n");
+		return false;
+	}
+	return true;
+}
+
 static void
 show_amplifiers(void)
 {
@@ -1111,7 +1395,7 @@ show_amplifiers(void)
 #define CMD_DB_PHYS             0x80860000UL
 #define CMD_DB_SIZE             0x20000UL
 #define GCC_PHYS                0x00100000UL
-#define GCC_SIZE                0x60000UL
+#define GCC_SIZE                (hw->gcc_size)
 
 struct cmd_db_slave {
 	uint16_t id, header_offset, data_offset, count, version, reserved[3];
@@ -1182,16 +1466,41 @@ show_power(void)
 static void
 probe_thread(__unused void *parameter, __unused wait_result_t result)
 {
+	uint32_t delay_s = 0;
+
+	/* speaker_delay=S: S seconds after the start, when rshell can read what it says (it held the boot up there) */
+	PE_parse_boot_argn("speaker_delay", &delay_s, sizeof(delay_s));
+	if (delay_s) {
+		delay_for_interval(delay_s, NSEC_PER_SEC);
+	}
+	/*
+	 * speaker_probe=1: the pins only (reads of TLMM; 24, 25, 104 and 105 are none of mona's reserved
+	 * gpios, qcom,gpios-reserved = 0-3, 18-21, 38). 2: and the amplifiers' chip IDs over I2C -- only if
+	 * the I2C pins are this processor's (see below) or with speaker_force_gpio=1. 9: and the RPMh names
+	 * of the audio supplies (the command database mapped; not needed for anything else).
+	 * (The staged pauses and the clock controller's mapping of the first version are gone: the map was
+	 * never used, and the pauses held a probe that hung or flooded the console for ten seconds more.)
+	 */
+	speaker_select_hw();
 	if (tlmm == 0) {
 		tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
 	}
-	gcc = ml_io_map(GCC_PHYS, GCC_SIZE);
-	cmd_db = ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);      /* memory, not registers: no alignment rules */
-	say("speaker: a look at the phone's sound hardware (level %u; nothing is switched on)\n", probe_level);
+	if (tlmm == 0) {
+		printf("speaker: the pins cannot be mapped\n");
+		thread_terminate(current_thread());
+	}
+	say("speaker: a look at the phone's sound hardware (%s, level %u; nothing is switched on)\n", hw->name, probe_level);
 	show_pins();
-	show_power();
+	if (probe_level >= 9) {
+		cmd_db = ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);      /* memory, not registers: no alignment rules */
+		if (cmd_db != 0) {
+			show_power();
+		}
+	}
 	if (probe_level >= 2) {
-		show_amplifiers();
+		if (i2c_pins_ours()) {
+			show_amplifiers();
+		}
 	}
 	say("speaker: done\n");
 	thread_terminate(current_thread());

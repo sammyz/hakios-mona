@@ -163,6 +163,7 @@
 #include <mach/vm_param.h>
 #include <vm/memory_types.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #include <sys/errno.h>
 #include <sys/hakios.input.h>
 #include <sys/hakios.qrtr.h>
@@ -216,9 +217,41 @@ static char kept[64 * 1024];
 static uint32_t kept_at;
 static bool kept_wrapped;
 
+/* the last of everything said, quiet or not, for the panel (wifi_show=N, see wifi_show_screen()) */
+static char screen_log[64 * 1024];
+static uint32_t screen_at;
+static bool screen_wrapped;
+
+extern void hakios_text_screen(const char *text, unsigned length);
+static int screen_live = -1;            /* boot-arg wifi_show_live=1: the panel redrawn at every line */
+
 static void
 say_line(const char *line, bool aloud)
 {
+	if (!leaving) {
+		for (const char *c = line; *c != 0; c++) {
+			screen_log[screen_at] = *c;
+			if (++screen_at == sizeof(screen_log)) {
+				screen_at = 0;
+				screen_wrapped = true;
+			}
+		}
+		if (screen_live < 0) {
+			uint32_t live = 0;
+
+			screen_live = PE_parse_boot_argn("wifi_show_live", &live, sizeof(live)) && live;
+		}
+		if (screen_live) {
+			/* what a reset leaves on the panel is then the last line said before it */
+			static char text[6144];
+			uint32_t length = screen_wrapped ? sizeof(screen_log) : screen_at, take = length > sizeof(text) ? sizeof(text) : length;
+
+			for (uint32_t i = 0; i < take; i++) {     /* the last 6 KB only: one screenful */
+				text[i] = screen_log[((screen_wrapped ? screen_at : 0) + length - take + i) % sizeof(screen_log)];
+			}
+			hakios_text_screen(text, take);
+		}
+	}
 	if (leaving) {
 		for (const char *c = line; *c != 0; c++) {
 			loader_log_putc(*c);
@@ -285,6 +318,71 @@ hakios_wifi_tell(const char *format, ...)
 	return 0;
 }
 #define tell hakios_wifi_tell
+
+/*
+ * Boot-arg wifi_show=N: when the steps are over, the last of what they and the driver said on the
+ * panel for N seconds (hakios_text_screen() of hakios.adreno.c), for a phone whose log cannot be read.
+ */
+static void
+wifi_show_screen(void)
+{
+	static char text[sizeof(screen_log)];
+	uint32_t seconds = 0, length = screen_wrapped ? sizeof(screen_log) : screen_at;
+
+	if (!PE_parse_boot_argn("wifi_show", &seconds, sizeof(seconds)) || seconds == 0) {
+		return;
+	}
+	uint32_t head = 0;
+
+	for (uint32_t i = 0; i < length; i++) {
+		text[i] = screen_log[(screen_wrapped ? screen_at + i : i) % sizeof(screen_log)];
+	}
+	char grep[32] = "";
+
+	/* wifi_show_grep=TEXT: only the lines that have TEXT in them */
+	if (PE_parse_boot_arg_str("wifi_show_grep", grep, sizeof(grep)) && grep[0] != 0) {
+		uint32_t out = 0, start = 0;
+		size_t glen = strlen(grep);
+
+		for (uint32_t i = 0; i <= length; i++) {
+			if (i == length || text[i] == '\n') {
+				bool hit = false;
+
+				for (uint32_t k = start; !hit && k + glen <= i; k++) {
+					hit = memcmp(text + k, grep, glen) == 0;
+				}
+				if (hit) {
+					memmove(text + out, text + start, i - start);
+					out += i - start;
+					text[out++] = '\n';
+				}
+				start = i + 1;
+			}
+		}
+		hakios_text_screen(text, out);
+		delay_for_interval(seconds, NSEC_PER_SEC);
+		return;
+	}
+	/* wifi_show_head=N: the screenful that begins N lines in (1: the very first), not the last one */
+	if (PE_parse_boot_argn("wifi_show_head", &head, sizeof(head)) && head != 0) {
+		uint32_t from = 0, lines = 0, to;
+
+		while (from < length && lines + 1 < head) {
+			if (text[from++] == '\n') {
+				lines++;
+			}
+		}
+		for (to = from, lines = 0; to < length && lines < 40; to++) {   /* about one screenful */
+			if (text[to] == '\n') {
+				lines++;
+			}
+		}
+		hakios_text_screen(text + from, to - from);
+	} else {
+		hakios_text_screen(text + (length > 6144 ? length - 6144 : 0), length > 6144 ? 6144 : length);
+	}
+	delay_for_interval(seconds, NSEC_PER_SEC);
+}
 
 /* The last of what was kept, into the log after all: the radio has not come up. */
 static void
@@ -391,6 +489,30 @@ struct block {
 	uint32_t phys, size;
 	vm_offset_t base;
 };
+
+/*
+ * mona (Moto G Stylus 2025, SM7435 "parrot"): the same WCN6750 behind the same kind of WPSS, at
+ * other addresses (its device tree): IPCC 0xed18000 (the WPSS still client 0x18), the
+ * operating system's RPMh DRV 0x17a20000 (rsc@17a00000, drv-2), the WPSS's memory 0x85300000
+ * (wpss_region, 25 MB: the image's segments fill it exactly), its firmware qca6755/wpss.*. The
+ * same: SMEM 0x80900000, the AOP's mailbox 0xc300000, the TCSR mutex, cmd-db, the apps SMMU and
+ * the radio's stream 0x1c00, PAS 6, the SMP2P items 617/616. Steps 4 and 5 (redwood's PMIC
+ * supplies and pins, read only) are skipped there.
+ */
+static bool wifi_mona;
+extern void hakios_big_note(unsigned line, const char *label, uint32_t value);  /* hakios.adreno.c */
+
+static bool
+wifi_is_mona(void)
+{
+	DTEntry entry = NULL;
+	const void *prop = NULL;
+	unsigned int size = 0;
+
+	return SecureDTLookupEntry(NULL, "/arm-io", &entry) == kSuccess && entry != NULL &&
+	       SecureDTGetProperty(entry, "device_type", &prop, &size) == kSuccess && prop != NULL && size >= 5 &&
+	       strncmp((const char *)prop, "mona", 4) == 0 && ((const char *)prop)[4] == '\0';
+}
 
 static void
 need(struct block *b)
@@ -1145,6 +1267,10 @@ step_rails(void)
 {
 	uint32_t version;
 
+	if (wifi_mona) {
+		printf("wifi: %u: mona: redwood's PMIC supplies are not this phone's; not read\n", step);
+		return true;
+	}
 	announce("map the PMIC arbiter (0xc440000, 0xc40a000, 0xe600000; the buttons' driver reads through it too) and read "
 	    "its version");
 	version = get(&arb_core, "version", ARB_VERSION);
@@ -1244,6 +1370,10 @@ step_pins(void)
 		const char *what;
 	} pins[] = { { 84, "the radio's enable or reset" }, { 85, "Bluetooth's reset" }, { 86, "Bluetooth's sw-ctrl" } };
 
+	if (wifi_mona) {
+		printf("wifi: %u: mona: the radio's pins are 35, 36, 61 there, not read here\n", step);
+		return true;
+	}
 	announce("read how the firmware left the radio's pins (registers the touch screen's driver uses too)");
 	need(&tlmm);
 	for (unsigned i = 0; i < sizeof(pins) / sizeof(pins[0]); i++) {
@@ -1256,10 +1386,68 @@ step_pins(void)
 	return true;
 }
 
+/*
+ * mona: the radio's enable. Android's Bluetooth power driver (btpower, dt bt_wcn6750
+ * qcom,wl-reset-gpio = TLMM 36) drives it high before the Wi-Fi firmware is up ("BTON: Turn Bt
+ * ON wl-reset-gpio(548) value(1)" 1.5 s before "icnss2: WLAN FW is ready"); with Android's Wi-Fi
+ * on the pin reads "gpio36: out high func0 10mA no pull". The boot chain leaves it low here, and
+ * then the firmware's handshake works (it runs in the WPSS) but the moment the radio moves data
+ * the phone resets. Made the same as Android has it: GPIO function, 10 mA, no pull, output high.
+ * One pin of the SoC's TLMM, not a PMIC; not among the dt's qcom,gpios-reserved. wifi_wlen=0: not.
+ */
+extern bool hakios_rpmh_regulator_on(const char *name, uint32_t mv);    /* hakios.goodix.c */
+
+static void
+mona_radio_enable(void)
+{
+	/*
+	 * The pins' registers begin 1 MB into the dt's pinctrl@f000000 (as hakios.goodix.c has them on
+	 * mona); 0xf024000, where the dt's base would put them, is outside and reading it resets the phone.
+	 */
+	static struct block wl_en = { "tlmm gpio36", 0x0f100000 + 0x1000 * 36, 0x1000 };
+	/*
+	 * First the chip's supplies, through RPMh (dt: qcom,wcn6750 vdd-cx-mx, vdd-1.8-xo, vdd-1.3-rfa;
+	 * bt_wcn6750 adds ipa-2p2 and io), each at its regulator's dt init voltage; Android's btpower
+	 * and icnss2 switch these on before the radio is used, the boot chain need not leave them on.
+	 * wifi_rails=0: not.
+	 */
+	static const struct {
+		const char *name;
+		uint32_t mv;
+	} rails[] = { { "smpb7", 972 }, { "smpb8", 1272 }, { "smpe8", 1872 }, { "smpb9", 2208 }, { "ldob22", 1800 } };
+	uint32_t cfg, io, allowed = 1, rails_on = 1, voted = 0;
+
+	PE_parse_boot_argn("wifi_rails", &rails_on, sizeof(rails_on));
+	for (unsigned i = 0; rails_on && i < sizeof(rails) / sizeof(rails[0]); i++) {
+		bool on = hakios_rpmh_regulator_on(rails[i].name, rails[i].mv);
+
+		printf("wifi: %u: mona: supply %s at %u mV: %s\n", step, rails[i].name, rails[i].mv, on ? "voted on" : "NOT VOTED");
+		voted |= on ? 1u << i : 0;
+	}
+	hakios_big_note(5, "WRV=", voted);
+	sleep_ms(20);
+
+	PE_parse_boot_argn("wifi_wlen", &allowed, sizeof(allowed));
+	cfg = get(&wl_en, "cfg", 0);
+	io = get(&wl_en, "io", 4);
+	printf("wifi: %u: mona: the radio's enable (gpio36): configuration %#x, %s; Android has it 0x300, high\n", step, cfg,
+	    (cfg & 1u << 9) ? (io & 2 ? "drives high" : "DRIVES LOW") : "an input");
+	if (!allowed || ((cfg & 0x3ff) == 0x300 && (io & 2) && (!(cfg & 1u << 11) || (cfg & 1u << 12)))) {
+		return;
+	}
+	wr(wl_en.base + 4, 2);                  /* the level first, so that it comes up high */
+	/* output; drive (4 + 1) * 2 = 10 mA; function 0; no pull; egpio_enable kept where egpio_present says so (goodix.c) */
+	wr(wl_en.base + 0, 1u << 9 | 4u << 6 | ((cfg & 1u << 11) ? 1u << 12 : 0));
+	sleep_ms(50);
+	printf("wifi: %u: mona: gpio36 now configuration %#x, io %#x\n", step, rd(wl_en.base + 0), rd(wl_en.base + 4));
+	hakios_big_note(4, "WLE=", rd(wl_en.base + 0) << 8 | (rd(wl_en.base + 4) & 3));
+}
+
 /* ---- step 6: the firmware ------------------------------------------------------------------------------ */
 
 #define PAS_WPSS                6               /* dt: qcom,pas-id of qcom,wpss@8a00000 */
-#define WPSS_MEMORY             0x9ae00000u     /* dt: reserved-memory wlan@9ae00000, that node's memory-region */
+static uint32_t wpss_memory_at = 0x9ae00000u;   /* dt: reserved-memory wlan@9ae00000 (mona: wpss_region@85300000) */
+#define WPSS_MEMORY             wpss_memory_at
 #define WPSS_MEMORY_SIZE        0x01900000u
 
 extern dev_t mdevlookup(int devid);
@@ -1317,6 +1505,9 @@ step_firmware(void)
 	uint64_t size = 0, files = 0;
 	uint32_t count, hashes = 0, lowest = ~0u, highest = 0;
 
+	if (wifi_mona) {
+		mona_radio_enable();
+	}
 	announce("find the DSP's image in the small image that came with the kernel, and check it against its own header");
 	image.segments = 0;
 	header = image_file("wpss.mdt", &size);
@@ -3350,6 +3541,7 @@ step_driver(uint32_t how)
 	error = hakios_lx_start();
 	radio_space_faults();
 	printf("wifi: %u: the driver's start returns %d\n", step, error);
+	hakios_big_note(3, "LXE=", (uint32_t)error);   /* the driver's own start: 0, or minus its errno */
 	return error == 0;
 }
 
@@ -3620,7 +3812,7 @@ smmu_look(void)
  * tree's node for it, a register of the GIC that raises the SPI whose number is written; the
  * node's interrupts are SPI 768..799, so vector v is the GIC's number 800 + v.
  */
-#define RADIO_MSI_REGISTER      0x17a10040ull
+#define RADIO_MSI_REGISTER      (wifi_mona ? 0x17210040ull : 0x17a10040ull)     /* dt: qcom,wcn6750 reg msi_addr */
 #define RADIO_FIRST_SPI         768u
 #define PTE_ADDRESS             0x0000fffffffff000ull
 #define SMMU_SGFSR              0x048           /* what the SMMU as a whole has refused ... */
@@ -3752,12 +3944,21 @@ radio_space_find(void)
 			radio_space.old_s2cr = s2cr;
 		}
 	}
-	for (radio_space.context = 0; radio_space.context < contexts && used[radio_space.context]; radio_space.context++) {
+	/*
+	 * Not below the contexts that can only translate at stage 2 (IDR1[23:16], NUMS2CB): Linux's
+	 * arm-smmu starts a stage-1 domain's search there too. On redwood the boot chain held 0 to 6
+	 * anyway; on mona 0 looked free, was taken, and the radio's first DMA reset the phone.
+	 */
+	radio_space.context = (idr1 >> 16) & 0xff;
+	printf("wifi: %u: the SMMU has %u contexts, the first %u of them for stage 2 only: looking from %u\n", step, contexts,
+	    radio_space.context, radio_space.context);
+	for (; radio_space.context < contexts && used[radio_space.context]; radio_space.context++) {
 	}
 	if (radio_space.match == ~0u || radio_space.context >= contexts) {
 		printf("wifi: %u: the SMMU has no match register or no context left\n", step);
 		return false;
 	}
+	hakios_big_note(6, "CTX=", radio_space.context | radio_space.match << 16 | ((idr1 >> 16) & 0xff) << 8);
 	apps_smmu_second.phys = apps_smmu.phys + radio_space.page;
 	apps_smmu_context.phys = apps_smmu.phys + (radio_space.pages + radio_space.context) * radio_space.page;
 	printf("wifi: %u: free: match register %u (smr %#x, s2cr %#x) and context %u, whose registers are at %#x; the SMMU's "
@@ -3956,12 +4157,16 @@ radio_space_try(void)
 {
 	bool as_found;
 
+	hakios_big_note(3, "SMU=", 0x1);                /* 1: about to look for a context */
 	if (!radio_space_find() || !radio_enter(RADIO_ADDRESSES, 0, 0, RADIO_PTE)) {
+		hakios_big_note(3, "SMU=", 0xbad1);
 		return;
 	}
+	hakios_big_note(3, "SMU=", 0x2 | radio_space.context << 8 | radio_space.match << 16);   /* 2: about to write it */
 	as_found = radio_space_on();
 	sleep_ms(pause_ms);
 	radio_space_off();
+	hakios_big_note(3, "SMU=", (as_found ? 0x600d : 0xbad2) | radio_space.context << 16);
 	printf("wifi: %u: %s\n", step, as_found ? "THE SMMU TOOK A CONTEXT FOR THE RADIO'S STREAM, and it has been taken back" :
 	    "THE SMMU DID NOT TAKE A CONTEXT FOR THE RADIO'S STREAM");
 }
@@ -4077,10 +4282,12 @@ hakios_wifi_network(uint8_t *name, unsigned *name_length, uint8_t *passphrase, u
 		}
 		line = stop + 1;
 	}
+	/* no passphrase (a name alone, or an empty second line): an open network */
 	printf("wifi: %u: which network to join: a name of %u bytes and a passphrase of %u bytes were given%s\n", step,
-	    lengths[0], lengths[1], lengths[0] == 0 || lengths[1] < 8 || lengths[1] > 63 ? ": NOT A NAME OF 1 TO 32 BYTES AND A "
-	    "PASSPHRASE OF 8 TO 63" : "");
-	if (lengths[0] == 0 || lengths[1] < 8 || lengths[1] > 63) {
+	    lengths[0], lengths[1], lengths[0] == 0 || (lengths[1] != 0 && (lengths[1] < 8 || lengths[1] > 63)) ? ": NOT A NAME OF "
+	    "1 TO 32 BYTES AND A PASSPHRASE OF 8 TO 63 (OR NONE, FOR AN OPEN NETWORK)" : lengths[1] == 0 ? " (an open network)" :
+	    "");
+	if (lengths[0] == 0 || (lengths[1] != 0 && (lengths[1] < 8 || lengths[1] > 63))) {
 		return false;
 	}
 	*name_length = lengths[0];
@@ -4191,7 +4398,7 @@ join_given(uint64_t began)
 	}
 	what.ssid_length = (uint8_t)name_length;
 	what.passphrase_length = (uint8_t)passphrase_length;
-	what.security = HAKIOS_STA_WPA2_PSK;
+	what.security = passphrase_length == 0 ? HAKIOS_STA_OPEN : HAKIOS_STA_WPA2_PSK;
 	error = hakios_sta_ask_join_standing(&what);
 	bzero(&what, sizeof(what));
 	for (unsigned waited = 0; error == 0 && hakios_sta_busy() && waited < 300; waited++) {
@@ -4201,6 +4408,8 @@ join_given(uint64_t began)
 		return;
 	}
 	hakios_sta_state(state);
+	hakios_big_note(7, "JON=", state->phase == HAKIOS_STA_JOINED ? 1u : 0xbad00000u | ((uint32_t)state->phase << 8) |
+	    ((uint32_t)state->last_error & 0xff));
 	if (state->phase == HAKIOS_STA_JOINED) {
 		tell("wifi: THE NETWORK OF THE FILE IS JOINED, %llu.%llu s after the kernel began on the radio\n", (now_us() - began) /
 		    1000000, (now_us() - began) / 100000 % 10);
@@ -4239,7 +4448,9 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 		} else {
 			failed = step;
 		}
+		hakios_big_note(1, "WFS=", step);
 	}
+	hakios_big_note(2, "WFR=", failed ? 0xbad00000u | failed : 0x600du);
 	last_step = needed[sizeof(needed) - 1];
 	if (failed == 0) {
 		tell("wifi: THE RADIO IS UP, %llu.%llu s after the kernel began on it\n", (now_us() - began) / 1000000,
@@ -4250,6 +4461,7 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 		    (now_us() - began) / 1000000);
 		say_kept();
 	}
+	wifi_show_screen();                     /* (after the join: what it said is the end of the log) */
 	steps_over(failed == 0 ? last_step : 0);
 	step = done;
 	whole_runs = false;
@@ -4275,7 +4487,14 @@ hakios_wifi_init(void)
 		printf("wifi: wifi=%u is not understood: wifi=1 turns the radio on, wifi_step=N goes the first N steps of that\n", on);
 		return;
 	}
-	if (pe_arm_get_soc_base_phys() != HAKIOS_SOC_BASE) {
+	wifi_mona = wifi_is_mona();
+	if (wifi_mona) {
+		ipcc.phys = 0x0ed18000;
+		rsc.phys = 0x17a20000;
+		wpss_memory_at = 0x85300000u;
+		printf("wifi: mona: IPCC %#x, RPMh DRV %#x, the WPSS's memory %#x\n", ipcc.phys, rsc.phys, wpss_memory_at);
+	}
+	if (!wifi_mona && pe_arm_get_soc_base_phys() != HAKIOS_SOC_BASE) {
 		if (last_step != 0 && PE_parse_boot_argn("wifi_lx", &back, sizeof(back)) && back) {
 			/* a check of what is under the driver: it gets as far as finding no firmware to talk to */
 			printf("wifi: this is not the phone; with wifi_lx the driver is started all the same, for what it does before "
@@ -4329,13 +4548,18 @@ hakios_wifi_init(void)
 		}
 	}
 	for (step = 1; step <= last_step; step++) {
-		if (!steps[step - 1]()) {
+		bool ok = steps[step - 1]();
+
+		hakios_big_note(1, "WFS=", step);       /* (for a phone whose log cannot be read while it runs) */
+		if (!ok) {
 			printf("wifi: step %u: FAILED; the steps after it are not attempted\n", step);
 			break;
 		}
 		printf("wifi: step %u: done\n", step);
 		done = step;
 	}
+	hakios_big_note(2, "WFR=", done == last_step ? 0x600du : 0xbad00000u | (done + 1));
+	wifi_show_screen();
 	step = done;
 	new_from = STEPS + 1;                   /* (what follows has been announced) */
 	steps_over(done);

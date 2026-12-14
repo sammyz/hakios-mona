@@ -9,7 +9,7 @@
 #                      RC=<file>    etc/rc: rc.launchd (default) hands process 1 to the iOS launchd
 #                                   after init's checks; rc.ios runs a few iOS programs and halts
 #                      JOBS="..."   labels of the stock iOS launchd jobs to load (default: IOS_JOBS)
-#                      REST=1       ... and the rest of them, started only when asked for (see mkjobs.py)
+#                      REST=0       without the rest of them (default: REST=1, started only when asked for; see mkjobs.py)
 #                      WIFID=0      without wifid, iOS's Wi-Fi daemon, which is in by default (see below)
 #                      OSLOG="..."  labels of the jobs whose os_log output goes to the console ("all": every
 #                                   one of JOBS; default: only the window server, which says little)
@@ -77,6 +77,9 @@
 #                    the kernel's apfs_lib has to read every volume back as the directory it was made of
 #                    (../tools/apfs/check-image.sh; the system image takes a few minutes more)
 set -e
+# launchd rejects group-writable job files/directories. Keep image permissions
+# independent of a builder account's inherited (for example Ubuntu 0002) umask.
+umask 022
 cd "$(dirname "$(readlink -f "$0")")"
 source ../xnu-env.sh
 
@@ -105,6 +108,7 @@ IOS_JOBS=${JOBS-"
 	com.apple.backboardd com.apple.mobile.usermanagerd com.apple.mobilegestalt.xpc com.apple.lsd
 	com.apple.powerd com.apple.analyticsd com.apple.logd_helper
 	com.apple.iconservices.iconservicesagent com.apple.pluginkit.pkd
+	com.apple.configd com.apple.mDNSResponder com.apple.captiveagent com.apple.symptomsd com.apple.nsurlsessiond com.apple.trustd com.apple.securityd com.apple.timed com.apple.ReportCrash com.apple.osanalytics.osanalyticshelper com.apple.sleepd com.apple.assetsd com.apple.photos.ImageConversionService com.apple.photos.VideoConversionService com.apple.tccd com.apple.bluetoothd com.apple.bluetoothuserd com.apple.BTServer.le com.apple.BlueTool com.apple.nanoregistryd
 	com.apple.SpringBoard
 "}
 # iOS's own Wi-Fi daemon, for Settings to have a Wi-Fi to show: the kernel answers it in
@@ -130,7 +134,8 @@ SILEO_BIN="chmod cp mkdir mv rm"
 INJECT=${INJECT-"/redwood/lib/libhakios.dylib backboardd containermanagerd containermanagerd_system
 /redwood/lib/libhakios.sb.dylib SpringBoard
 /redwood/lib/libhakios.media.dylib mediaserverd
-/redwood/lib/libhakios.app.dylib Sileo
+/redwood/lib/libhakios.app.dylib Sileo MobileSlideShow MobileSafari
+/redwood/lib/libhakios.bt.dylib bluetoothd BlueTool BTLEServer bluetoothuserd
 /redwood/lib/libhakios.tweaks.dylib Preferences"}
 # STOREFRONT=1: and a library of ours inside appstored as well (src/inject_store.c). It is not in the
 # list above because it changes what the daemon believes: AMS's account is made to answer with the
@@ -172,6 +177,9 @@ cp obj/child root/bin/child
 [ -f obj/var_store ] && cp obj/var_store root/bin/
 cp com.hakios.varstore.plist root/LaunchDaemons/
 echo "Darwin on hakios: image built $(date '+%Y-%m-%d %H:%M')" > root/etc/motd
+# BlueTool's boot/init/deepsleep scripts for a controller the kernel has already set up (etc/bluetool;
+# src/bt_inject.c points /etc/bluetool/<model>.<kind>.script at them)
+mkdir -p root/etc/bluetool && cp etc/bluetool/*.script root/etc/bluetool/
 # 300000 bytes, byte i = (i*31 + (i>>8)) & 0xff; init verifies it through read() and mmap()
 python3 -c "import sys; sys.stdout.buffer.write(bytes((i*31 + (i>>8)) & 0xff for i in range(300000)))" > root/share/pattern.bin
 # EXTRA_SHARE: whole directories of data for a one-off diagnostic, each under its own name. Here and
@@ -188,6 +196,10 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		# ordinary dynamically linked programs of our own, built against the iOS SDK
 		$DYN -o obj/hello_dyn src/hello_dyn.c
 		$DYN -framework CoreFoundation -o obj/svc_test src/svc_test.c
+		$DYN -o obj/xpc_ping src/xpc_ping.c
+		$DYN -lobjc -o obj/imp_find src/imp_find.c
+		$DYN -o obj/bt_test src/bt_test.c
+		$DYN -dynamiclib -install_name /redwood/lib/libhakios.bt.dylib -framework CoreFoundation -framework IOKit -framework Security -lMobileGestalt -o obj/libhakios.bt.dylib src/bt_inject.c
 		$DYN -Wno-four-char-constants -framework CoreFoundation -framework IOSurface -o obj/surf_test src/surf_test.c
 		$DYN -o obj/rwtouch src/rwtouch.c
 		$DYN -framework CoreFoundation -framework AudioToolbox -framework AVFoundation -lobjc -o obj/sound_test src/sound_test.c
@@ -213,6 +225,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		$DYN -framework CoreFoundation -framework CoreGraphics -framework ImageIO -o obj/snap_test src/snap_test.c
 		$DYN -framework CoreFoundation -framework CoreGraphics -framework CoreText -o obj/font_test src/font_test.c
 		$DYN -fobjc-arc -framework Foundation -framework SystemConfiguration -o obj/net_test src/net_test.m
+		$DYN -framework CoreFoundation -framework IOKit -o obj/rshell src/rshell.c            # (a way in over the network: boot-arg rshell=1)
 		# (the account database answers only a client with the entitlements its own daemons hold: src/store_test.m)
 		$DYN -fobjc-arc -framework Foundation -framework Accounts -o obj/store_test src/store_test.m &&
 			{ ${LDID:-ldid} -Ssrc/store_test.entitlements obj/store_test 2>/dev/null ||
@@ -240,7 +253,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 			-o obj/libhakios.tweaks.dylib src/inject_tweaks.c
 		# ... and inside an application, to say what killed it (src/inject_app.c)
 		$DYN -dynamiclib -install_name /redwood/lib/libhakios.app.dylib -lobjc \
-			-o obj/libhakios.app.dylib src/inject_app.c
+			-lc++ -o obj/libhakios.app.dylib src/inject_app.c src/inject_cxx.cpp
 		$DYN -O2 -dynamiclib -install_name /redwood/lib/libhakios.media.dylib -framework CoreFoundation -framework CoreMedia \
 			-framework CoreVideo -framework IOSurface -lobjc \
 			-o obj/libhakios.media.dylib src/inject_media.c src/camera_device.c src/camera_isp.c
@@ -279,13 +292,14 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 			[ -f $M/air_run ] && cp $M/air_run obj/air_run
 		fi
 	fi
-	cp obj/hello_dyn obj/svc_test obj/surf_test obj/rwtouch obj/mg_test root/bin/
+	cp obj/hello_dyn obj/svc_test obj/xpc_ping obj/imp_find obj/bt_test obj/surf_test obj/rwtouch obj/mg_test root/bin/
 	[ -f obj/cpu_test ] && cp obj/cpu_test root/bin/        # (a prebuilt/ from before this program has none)
 	[ -f obj/cow_test ] && cp obj/cow_test root/bin/
 	[ -f obj/cg_test ] && cp obj/cg_test root/bin/
 	[ -f obj/shm_test ] && cp obj/shm_test root/bin/
 	[ -f obj/apfs_mmap_test ] && cp obj/apfs_mmap_test root/bin/
 	[ -f obj/vol_ls ] && cp obj/vol_ls root/bin/
+	[ -f obj/rshell ] && cp obj/rshell root/bin/
 	[ -f obj/snap_test ] && cp obj/snap_test root/bin/
 	[ -f obj/font_test ] && cp obj/font_test root/bin/
 	[ -f obj/metal_test ] && cp obj/metal_test root/bin/
@@ -309,11 +323,43 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	[ -f obj/libhakios.store.dylib ] && cp obj/libhakios.store.dylib root/lib/
 	[ -f obj/libhakios.fairplay.dylib ] && cp obj/libhakios.fairplay.dylib root/lib/
 	[ -f obj/libhakios.app.dylib ] && cp obj/libhakios.app.dylib root/lib/
+	[ -f obj/libhakios.bt.dylib ] && cp obj/libhakios.bt.dylib root/lib/
 	[ -f obj/libhakios.tweaks.dylib ] && cp obj/libhakios.tweaks.dylib root/lib/
 	if [ -f obj/HakiosAudio ]; then
 		mkdir -p root/lib/HakiosAudio.driver
 		cp obj/HakiosAudio root/lib/HakiosAudio.driver/
 		cp src/audio_plugin.plist root/lib/HakiosAudio.driver/Info.plist
+	fi
+	# Apple's Bluetooth audio plug-in (AirPods): the audio server's client of bluetoothd ("[Server.Audio]
+	# unable to sendMsg due to no available xpc client connections" without it). select-system.py leaves
+	# System/Library/Audio out of the system image, so it is taken from rootfs.dmg once (568 KB) and put
+	# in this image; init binds /redwood/hal over the plug-in directory (bt_audio=0 at boot: not).
+	BTHAL=System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver
+	if [ "${BTAUDIO-1}" != 0 ] && [ -f $IOS/rootfs.dmg ]; then
+		[ -f $IOS/btaudio/$BTHAL/BTAudioHALPlugin ] || 7z x -y -o$IOS/btaudio $IOS/rootfs.dmg "$BTHAL" -r > /dev/null
+		if [ -f $IOS/btaudio/$BTHAL/BTAudioHALPlugin ]; then
+			rm -rf root/lib/BTAudioHALPlugin.driver
+			cp -r $IOS/btaudio/$BTHAL root/lib/
+			chmod -R go-w root/lib/BTAudioHALPlugin.driver
+		else
+			echo "build.sh: BTAudioHALPlugin.driver not found in rootfs.dmg; AirPods will have no sound"
+		fi
+		# ... and the spatial mixer's impulse responses: media playback (AVPlayer, Safari's video) to
+		# headphones goes through AUSpatialMixerV2, which fails without them ("HRTFNFSpatializer::initialize:
+		# error -50 ... HRIR_default.ir", then "MEMixerChannel ... error -10851") and the movie is silent.
+		# 3.9 MB of 63; init lays /redwood/sysaudio over /System/Library/Audio, as a union.
+		IRS=System/Library/Audio/Tunings/IRs
+		[ -f $IOS/btaudio/$IRS/HRIR_default.ir ] || 7z x -y -o$IOS/btaudio $IOS/rootfs.dmg "$IRS/HRIR_default.ir" \
+			"$IRS/Generic/HRIR_General.ir" "$IRS/Generic/BRIR_General.ir" "$IRS/Generic/BRIR_General_Personalized.ir" \
+			"$IRS/Generic/Reverb_General.ir" "$IRS/Generic/Reverb_General_Personalized.ir" > /dev/null
+		if [ -f $IOS/btaudio/$IRS/HRIR_default.ir ]; then
+			rm -rf root/sysaudio
+			mkdir -p root/sysaudio/Tunings
+			cp -r $IOS/btaudio/$IRS root/sysaudio/Tunings/
+			chmod -R go-w root/sysaudio
+		else
+			echo "build.sh: the spatial mixer's IRs not found in rootfs.dmg; videos will be silent on headphones"
+		fi
 	fi
 	if [ -n "$GL" ]; then
 		cp obj/libOSMesa.8.dylib root/lib/
@@ -373,6 +419,24 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 			printf 'f\t600\t0\t0\t/private/var/root/.ssh/%s\t/var/root/.ssh/%s\n' $k $k >> root/etc/var.skel
 		done
 	fi
+	# Bluetooth pairings kept between builds (AirPods): ../bt-pairing, taken off a running phone, never in the
+	# repository and never in a SHARE=1 image (the keychain holds the link keys, and Wi-Fi and other secrets).
+	# The keychain goes back to /private/var/Keychains at boot (securityd's, uid 64); bluetoothd's devices
+	# file to its container, whose name changes every boot, through src/bt_inject.c (seed_devices).
+	if [ -z "$SHARE" ] && [ -f ../bt-pairing/keychain-2.db ] && [ -f ../bt-pairing/devices.plist ]; then
+		mkdir -p root/var/Keychains root/etc/bt root/var/mobile/Library/Preferences
+		for k in keychain-2.db keychain-2.db-wal; do
+			[ -f ../bt-pairing/$k ] || continue
+			cp ../bt-pairing/$k root/var/Keychains/$k
+			printf 'f\t600\t64\t64\t/private/var/Keychains/%s\t/var/Keychains/%s\n' $k $k >> root/etc/var.skel
+		done
+		cp ../bt-pairing/devices.plist root/etc/bt/devices.plist
+		if [ -f ../bt-pairing/m-com.apple.BTServer.plist ]; then       # (Bluetooth on at boot)
+			cp ../bt-pairing/m-com.apple.BTServer.plist root/var/mobile/Library/Preferences/com.apple.BTServer.plist
+			printf 'f\t600\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.BTServer.plist\t/var/mobile/Library/Preferences/com.apple.BTServer.plist\n' >> root/etc/var.skel
+		fi
+		echo "build.sh: Bluetooth pairings from ../bt-pairing (do not pass this image on)"
+	fi
 	cp ${RC:-rc.launchd} root/etc/rc
 	cp ${RC_JOBS:-rc.jobs} root/etc/rc.jobs
 	# QUIET=1: launchd's own standard error goes nowhere (src/init.c). It says a few thousand
@@ -388,7 +452,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	cp com.hakios.demo.plist com.hakios.wifi.plist root/LaunchDaemons/
 	VOLUME=""
 	[ -n "$FLASHBOOT" ] && [ -f $IOS/rootfs.slt ] && VOLUME="--root-volume $IOS/rootfs.slt"
-	[ -n "$IOS_JOBS" ] && OSLOG=${OSLOG-com.apple.backboardd} ./mkjobs.py ${REST:+--rest} $VOLUME $IOS/rootfs root/LaunchDaemons $IOS_JOBS
+	[ -n "$IOS_JOBS" ] && OSLOG=${OSLOG-com.apple.backboardd} ./mkjobs.py $([ "${REST-1}" != 0 ] && echo --rest) $VOLUME $IOS/rootfs root/LaunchDaemons $IOS_JOBS
 fi
 # firmware of the phone's own hardware, where somebody has pulled it from the phone's Android into ../fw-gpu
 # (it is the vendor's and never in the repository): the kernel's GPU bring-up, bsd/dev/hakios.adreno.c, finds it in fw/
@@ -401,7 +465,7 @@ fi
 # board data and the regulatory database (image/qca6750 there; 60 and 24 KB)
 if [ -f ../fw-wifi/wpss.mdt ]; then
 	mkdir -p root/fw
-	install -m 0644 ../fw-wifi/wpss.mdt ../fw-wifi/wpss.b0[2-9] root/fw/
+	install -m 0644 ../fw-wifi/wpss.mdt ../fw-wifi/wpss.b[0-9][0-9] root/fw/      # (redwood b02..b07; mona qca6755 b00..b12)
 	for f in bd_m20gl.elf regdb_xiaomi.bin; do
 		[ -f ../fw-wifi/qca6750/$f ] && install -m 0644 ../fw-wifi/qca6750/$f root/fw/
 	done
@@ -417,6 +481,13 @@ if [ -f ../fw-haptic/aw8697_haptic.bin ]; then
 	mkdir -p root/fw
 	install -m 0644 ../fw-haptic/aw8697_haptic.bin root/fw/
 fi
+# ... and the Bluetooth half of the radio's patch and NVM, the phone's /vendor/bt_firmware/image/msbtfw12.mbn and
+# msnv12.bin (ROM 0x0102; the vendor's, not in the repository), from ../fw-bt: bsd/dev/hakios.bt.c, bt=1
+for f in ../fw-bt/msbtfw*.mbn ../fw-bt/msnv*.bin; do
+	[ -f "$f" ] || continue
+	mkdir -p root/fw
+	install -m 0644 "$f" root/fw/
+done
 # ... and the cameras' register tables (bsd/dev/hakios.camera.c, cam=2 and up), made by tools/camsensor.py out of
 # the sensors' module files of Android's camera stack, the phone's /vendor/lib64/camera/com.qti.sensormodule.
 # hakios_<maker>_<sensor>_<camera>.bin, in ../fw-camera (the vendor's: neither they nor the tables are in the
@@ -440,7 +511,9 @@ done
 # the loader takes.
 if [ -n "$ADSP" ] && [ -f ../fw-audio/adsp.mdt ]; then
 	mkdir -p root/fw
-	install -m 0644 ../fw-audio/adsp.mdt ../fw-audio/adsp.b0[2-9] ../fw-audio/adsp.b[1-9][0-9] root/fw/
+	install -m 0644 ../fw-audio/adsp.mdt ../fw-audio/adsp.b0[0-9] ../fw-audio/adsp.b[1-9][0-9] root/fw/
+	# (and the speaker amplifiers' configuration beside it: hakios.speaker.c, sound=2 and up)
+	[ -f ../fw-audio/aw882xx_acf.bin ] && install -m 0644 ../fw-audio/aw882xx_acf.bin root/fw/
 fi
 # Firmware that is not there is otherwise silent at build time and speaks only much later, deep in a
 # device log -- "adreno: THE GPU IS NOT STARTED: the small image has no fw/a660_gmu.bin" cost a phone
@@ -473,6 +546,7 @@ for f in extensions.plist extensions.plist.sig; do
 	[ -f $IOS/rootfs/System/Library/xpc/$f ] && cp $IOS/rootfs/System/Library/xpc/$f root/xpc/
 done
 [ -d root/lib/HakiosAudio.driver ] && ln -s /redwood/lib/HakiosAudio.driver root/hal/HakiosAudio.driver
+[ -d root/lib/BTAudioHALPlugin.driver ] && ln -s /redwood/lib/BTAudioHALPlugin.driver root/hal/BTAudioHALPlugin.driver
 # the image: zlib where it saves room (a small file whole in its attribute, as Apple keeps them); fw/
 # as it is, which the kernel's drivers use where it lies in memory (bsd/dev/hakios.image.c)
 python3 ../tools/apfs/mkapfs.py -z --plain fw -o root.apfs redwood=root | tail -1
@@ -517,7 +591,7 @@ if [ -n "$FLASHBOOT" ] && [ -f $CACHE/dyld_shared_cache_arm64 ]; then
 	# from the iOS volume's /fw, which src/init.c (flash_root) binds to this
 	if [ -f ../fw-audio/adsp.mdt ]; then
 		mkdir -p flashboot/fw
-		cp ../fw-audio/adsp.mdt ../fw-audio/adsp.b0[2-9] ../fw-audio/adsp.b[1-9][0-9] flashboot/fw/
+		cp ../fw-audio/adsp.mdt ../fw-audio/adsp.b0[0-9] ../fw-audio/adsp.b[1-9][0-9] flashboot/fw/
 	fi
 	if [ -f ../fw-audio/aw882xx_acf.bin ]; then
 		mkdir -p flashboot/fw
@@ -587,7 +661,7 @@ if [ -f $IOS/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 	# it once the root is mounted (bsd/dev/hakios.adsp.c, adsp=1): 20 MB that do not fit beside GL=1 in the small image
 	if [ -f ../fw-audio/adsp.mdt ]; then
 		mkdir -p sysroot/fw
-		cp ../fw-audio/adsp.mdt ../fw-audio/adsp.b0[2-9] ../fw-audio/adsp.b[1-9][0-9] sysroot/fw/
+		cp ../fw-audio/adsp.mdt ../fw-audio/adsp.b0[0-9] ../fw-audio/adsp.b[1-9][0-9] sysroot/fw/
 	fi
 	# MPSS firmware is much too large for the small boot image. Keep it in the system APFS,
 	# only when explicitly requested, after checking every loadable segment against this DTB.

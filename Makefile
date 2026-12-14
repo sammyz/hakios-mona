@@ -19,6 +19,8 @@
 #   SECS=600             the session's length for make phone / make qemu
 #   JOBS=8               parallel jobs for the kernel build
 
+SHELL := /bin/bash
+
 DEVICE ?= poco-x5-pro
 JOBS ?= 8
 SECS ?= 600

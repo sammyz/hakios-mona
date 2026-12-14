@@ -384,4 +384,22 @@ psci_smp_stop_here(void)
 	}
 }
 
+/*
+ * psci_system_reset: PSCI SYSTEM_RESET, the whole phone restarts from its boot loader (on a
+ * Qualcomm one: into its own system, since a fastboot boot is not kept). PSCI SYSTEM_OFF for a
+ * halt. It returns only if the firmware refused.
+ */
+#define PSCI_SYSTEM_OFF         0x84000008u
+#define PSCI_SYSTEM_RESET       0x84000009u
+
+int psci_system_reset(int off);
+int
+psci_system_reset(int off)
+{
+	int64_t status = psci_call(off ? PSCI_SYSTEM_OFF : PSCI_SYSTEM_RESET, 0, 0, 0);
+
+	kprintf("psci: SYSTEM_%s refused: %s\n", off ? "OFF" : "RESET", psci_error(status));
+	return -1;
+}
+
 #endif /* defined(GENERIC_PSCI_SMP) */

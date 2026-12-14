@@ -69,6 +69,7 @@
 #include <mach/vm_param.h>
 #include <vm/memory_types.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #include <sys/errno.h>
 #include <sys/kauth.h>
 #include <sys/stat.h>
@@ -112,6 +113,20 @@ static void rmtfs_stop(void);
 
 #define STEPS                   11
 #define HAKIOS_SOC_BASE        0x00400000ul    /* where the loader says the phone's peripherals begin */
+
+static bool mpss_mona;                  /* true on Moto G Stylus 2025 ("mona" / SM6475 parrot) */
+
+static bool
+mpss_is_mona(void)
+{
+	DTEntry entry = NULL;
+	const void *prop = NULL;
+	unsigned int size = 0;
+
+	return SecureDTLookupEntry(NULL, "/arm-io", &entry) == kSuccess && entry != NULL &&
+	       SecureDTGetProperty(entry, "device_type", &prop, &size) == kSuccess && prop != NULL && size >= 5 &&
+	       strncmp((const char *)prop, "mona", 4) == 0 && ((const char *)prop)[4] == '\0';
+}
 
 static uint32_t last_step, pause_ms = 2200, listen_seconds = 3;
 static uint32_t step;                   /* the one being performed */
@@ -1007,9 +1022,13 @@ ipa_clock(bool on)
 	 * what this tells (modem_ipa_bus=0: not voted).
 	 */
 	if (!option("modem_ipa_bus_off")) {
-		static const char *const buses[] = { "SN8", "SH0", "MC0", "ACV" };
+		/* parrot (mona): SN3 qnm_aggre2_noc, SN0 qns_gemnoc_sf, SH0 qns_llcc, MC0/ACV ebi, CN0 qhs_ipa (interconnect/qcom/parrot.c) */
+		static const char *const buses_redwood[] = { "SN8", "SH0", "MC0", "ACV" };
+		static const char *const buses_mona[] = { "SN3", "SN0", "SH0", "MC0", "ACV", "CN0" };
+		const char *const *buses = mpss_mona ? buses_mona : buses_redwood;
+		unsigned count = mpss_mona ? sizeof(buses_mona) / sizeof(buses_mona[0]) : sizeof(buses_redwood) / sizeof(buses_redwood[0]);
 
-		for (unsigned b = 0; b < sizeof(buses) / sizeof(buses[0]); b++) {
+		for (unsigned b = 0; b < count; b++) {
 			rpmh_command(buses[b], BCM_VOTE(on, on ? 0x3fffu : 0));
 		}
 	}
@@ -1042,9 +1061,11 @@ step_survey(void)
 
 /* ---- step 2: the firmware -------------------------------------------------------------------------- */
 
-#define MPSS_MEMORY             0x8b800000u     /* dt: reserved-memory mpss@8b800000, memory-region of qcom,mss@4080000 */
-#define MPSS_MEMORY_SIZE        0x0f600000u
-#define PAS_MPSS                4               /* dt: qcom,pas-id */
+/* redwood: reserved-memory mpss@8b800000 (0x0f600000); mona: mpss_region@8bc00000 (0x0e600000), qcom,pas-id = 4 */
+static uint32_t mpss_memory = 0x8b800000u, mpss_memory_size = 0x0f600000u;
+#define MPSS_MEMORY             mpss_memory
+#define MPSS_MEMORY_SIZE        mpss_memory_size
+#define PAS_MPSS                4               /* dt: qcom,pas-id / parrot_mpss_resource */
 
 
 /*
@@ -1760,13 +1781,16 @@ step_our_item(void)
 	 */
 	{
 		uint32_t ipa_item = 497, ipa_size = 0;
+		/* mona DT /soc/qcom,ipa@3e00000/ipa_smmu_ap qcom,ipa-q6-smem-size = 0xb000 (redwood: 0x9000) */
+		uint32_t ipa_smem_sz = mpss_mona ? 0xb000u : 0x9000u;
 
 		PE_parse_boot_argn("modem_ipa_item", &ipa_item, sizeof(ipa_item));
 		if (ipa_item != 0) {
 			if (smem_item(ipa_item, &ipa_size) != 0) {
 				printf("mpss: %u: the IPA's item %u is there already (%u bytes)\n", step, ipa_item, ipa_size);
-			} else if (our_item_make(partition, ipa_item, 0x9000)) {
-				tell("mpss: %u: THE IPA'S ITEM %u MADE, 0x9000 bytes, zeroed (the modem's filter tables go there)\n", step, ipa_item);
+			} else if (our_item_make(partition, ipa_item, ipa_smem_sz)) {
+				tell("mpss: %u: THE IPA'S ITEM %u MADE, %#x bytes, zeroed (the modem's filter tables go there)\n", step, ipa_item,
+				    ipa_smem_sz);
 			} else {
 				printf("mpss: %u: the IPA's item %u could not be made\n", step, ipa_item);
 			}
@@ -1812,75 +1836,89 @@ static struct block gsi_ee0 = { "gsi-ee0", 0x01e16000, 0x1000 };
 static void
 ipa_status(const char *when)
 {
-	uint32_t shared, uc0, uc3, uc5, uc7, uc8, gsi, error;
+	uint32_t shared, hw_size, uc_off, uc0 = 0, uc3 = 0, uc5 = 0, uc7 = 0, uc8 = 0, iface = 0, gsi, error;
 
 	need(&ipa_regs);
 	need(&ipa_sram);
 	need(&gsi_ee0);
-	shared = rd(ipa_regs.base + 0x54);
-	uc0 = rd(ipa_sram.base + 0x00);         /* command (byte 0) */
-	uc3 = rd(ipa_sram.base + 0x0c);         /* response (byte 0) */
-	uc5 = rd(ipa_sram.base + 0x14);         /* event (byte 0) */
-	uc7 = rd(ipa_sram.base + 0x1c);         /* first error address */
-	uc8 = rd(ipa_sram.base + 0x20);         /* hw_state (byte 0), warning counter (byte 1) */
-	gsi = rd(gsi_ee0.base + 0x000);         /* GSI_STATUS */
-	error = rd(gsi_ee0.base + 0x200);       /* ERROR_LOG */
-	tell("mpss: ipa: %s: shared memory %#x (offset %u, %u bytes); uC command %#x response %#x (1: booted) event %#x error address %#x "
-	    "hw_state %u warnings %u, interface %#x; GSI status %#x (%s), error log %#x\n", when, shared, 8 * (shared >> 16),
-	    8 * (shared & 0xffff), uc0 & 0xff, uc3 & 0xff, uc5 & 0xff, uc7, uc8 & 0xff, (uc8 >> 8) & 0xff, rd(ipa_sram.base + 0x24) & 0xffff,
-	    gsi, gsi & 1 ? "ENABLED" : "NOT ENABLED", error);
+	shared = rd(ipa_regs.base + (mpss_mona ? 0x40 : 0x54));          /* SHARED_MEM_SIZE: 0x40 on v5.0, 0x54 on v4.11 */
 	ipa_mem_offset = 8 * (shared >> 16);
+	hw_size = 8 * (shared & 0xffffu);
+	uc_off = ipa_mem_offset + (mpss_mona ? 0x1000u : 0u);           /* IPA_MEM_UC_SHARED: after 4 KB UC_EVENT_RING on v5.0 */
+	if ((uint64_t)uc_off + 0x28u <= ipa_sram.size) {
+		uc0 = rd(ipa_sram.base + uc_off + 0x00);                /* command (byte 0) */
+		uc3 = rd(ipa_sram.base + uc_off + 0x0c);                /* response (byte 0) */
+		uc5 = rd(ipa_sram.base + uc_off + 0x14);                /* event (byte 0) */
+		uc7 = rd(ipa_sram.base + uc_off + 0x1c);                /* first error address */
+		uc8 = rd(ipa_sram.base + uc_off + 0x20);                /* hw_state (byte 0), warning counter (byte 1) */
+		iface = rd(ipa_sram.base + uc_off + 0x24) & 0xffffu;
+	}
+	gsi = rd(gsi_ee0.base + 0x000);                                 /* GSI_STATUS */
+	error = rd(gsi_ee0.base + (mpss_mona ? 0x240 : 0x200));         /* ERROR_LOG: 0x25240 on v5.0, 0x12200 on v4.11 */
+	tell("mpss: ipa: %s: shared memory %#x (offset %u, %u bytes); uC(+%#x) command %#x response %#x (1: booted) event %#x error address "
+	    "%#x hw_state %u warnings %u, interface %#x; GSI status %#x (%s), error log %#x\n", when, shared, ipa_mem_offset,
+	    hw_size, uc_off, uc0 & 0xff, uc3 & 0xff, uc5 & 0xff, uc7, uc8 & 0xff, (uc8 >> 8) & 0xff, iface, gsi,
+	    gsi & 1 ? "ENABLED" : "NOT ENABLED", error);
 }
 
 
 /*
  * The IPA's local memory as Linux's ipa_mem_config() and ipa_mem_setup() leave it before the modem
  * is told of it: zeroed, with "canaries" (0xdeadbeef) in the words before the regions that have
- * them (IPA v4.11: ipa_data-v4.11.c), and the register that says where the modem's processing
- * contexts begin. The modem reads this memory for the microcontroller's state and its own tables;
- * what it finds there after power-on is whatever was left.
+ * them (IPA v4.11: ipa_data-v4.11.c; IPA v5.0+: ipa_data-v5.0.c), and the register that says where
+ * the modem's processing contexts begin.
  */
+struct ipa_sram_canary {
+	uint16_t offset, canaries;
+};
+
 static void
 ipa_memory_init(void)
 {
-	static const struct {
-		uint16_t offset, canaries;
-	} regions[] = {
-		/* Android's _ipa_init_sram_v3() for IPA 4.11 (its ipa_4_11_mem_part): two before each table and the modem's
-		 * headers and processing contexts, one 16 bytes before the NAT table (0x17a0) and the modem's quota statistics
-		 * (0x1d00), two before the modem's region (0x27d8), one at the end */
+	/* Android's _ipa_init_sram_v3() for IPA 4.11 (ipa_4_11_mem_part) */
+	static const struct ipa_sram_canary regions_4_11[] = {
 		{ 0x0288, 2 }, { 0x0308, 2 }, { 0x0388, 2 }, { 0x0408, 2 }, { 0x0488, 2 }, { 0x0508, 2 }, { 0x0588, 2 }, { 0x0608, 2 },
 		{ 0x0688, 2 }, { 0x0ad0, 2 }, { 0x1794, 1 }, { 0x1cf4, 1 }, { 0x27d8, 2 }, { 0x3000, 1 },
 	};
-	const uint32_t size = 0x3000;
+	/* IPA v5.0+ layout (motorola-kernel/drivers/net/ipa/data/ipa_data-v5.0.c:311-436): UC area ends at 0x1280, PDN_CONFIG at 0x4fe8 */
+	static const struct ipa_sram_canary regions_5_0[] = {
+		{ 0x1288, 2 }, { 0x1308, 2 }, { 0x1388, 2 }, { 0x1408, 2 }, { 0x1488, 2 }, { 0x1528, 2 }, { 0x15c8, 2 }, { 0x1668, 2 },
+		{ 0x1708, 2 }, { 0x1b40, 2 }, { 0x2868, 2 }, { 0x2918, 2 }, { 0x2cd0, 2 }, { 0x3898, 2 }, { 0x4ee8, 2 },
+	};
+	const struct ipa_sram_canary *regions = mpss_mona ? regions_5_0 : regions_4_11;
+	unsigned rcount = mpss_mona ? sizeof(regions_5_0) / sizeof(regions_5_0[0]) : sizeof(regions_4_11) / sizeof(regions_4_11[0]);
+	uint32_t from = mpss_mona ? 0x1288u : 0x0288u;
+	uint32_t size = mpss_mona ? 0x5000u : 0x3000u;
+	uint32_t proc_ctx = mpss_mona ? 0x1b40u : 0x0ad0u;
+	uint32_t proc_reg = mpss_mona ? 0x478u : 0x1e8u;
 
 	need(&ipa_sram);
 	need(&ipa_regs);
-	/* from 0x288: the microcontroller's own area (its shared words at 0, its info at 0x80) is left alone, as Linux leaves it */
-	for (uint32_t at = 0x288; at < size; at += 4) {
+	if ((uint64_t)ipa_mem_offset + size > ipa_sram.size) {
+		size = ipa_sram.size > ipa_mem_offset ? (uint32_t)(ipa_sram.size - ipa_mem_offset) : 0;
+	}
+	for (uint32_t at = from; at + 4 <= size; at += 4) {
 		wr(ipa_sram.base + ipa_mem_offset + at, 0);
 	}
-	for (unsigned r = 0; r < sizeof(regions) / sizeof(regions[0]); r++) {
-		for (unsigned c = 1; c <= regions[r].canaries; c++) {
-			wr(ipa_sram.base + ipa_mem_offset + regions[r].offset - 4 * c, 0xdeadbeef);
+	for (unsigned r = 0; r < rcount; r++) {
+		if (regions[r].offset <= size) {
+			for (unsigned c = 1; c <= regions[r].canaries; c++) {
+				if (regions[r].offset >= 4 * c) {
+					wr(ipa_sram.base + ipa_mem_offset + regions[r].offset - 4 * c, 0xdeadbeef);
+				}
+			}
 		}
 	}
-	wr(ipa_regs.base + 0x1e8, ipa_mem_offset + 0x0ad0);    /* LOCAL_PKT_PROC_CNTXT: the modem's processing contexts */
+	wr(ipa_regs.base + proc_reg, ipa_mem_offset + proc_ctx); /* LOCAL_PKT_PROC_CNTXT */
 	settle();
-	printf("mpss: ipa: its local memory zeroed (0x288..%#x at offset %#x), the canaries written, the processing contexts' base set\n",
-	    size, ipa_mem_offset);
+	printf("mpss: ipa: its local memory zeroed (%#x..%#x at offset %#x), the canaries written, the processing contexts' base set (%#x)\n",
+	    from, size, ipa_mem_offset, proc_ctx);
 }
 
 
 /*
- * What Android's IPA driver programs into the IPA after its firmware starts and before the modem
- * boots (techpack/dataipa, ipa3_post_init(): ipa3_init_hw(), ipa3_set_resorce_groups_min_max_limits(),
- * ipa3_cfg_route()), as read from its source for IPA 4.11 and from the live registers of the phone's
- * Android (debugfs gen_reg): the QSB masters' outstanding reads and writes, the Qtime timers, the
- * GSI's in-order bits of COMP_CFG, the idle indication for clock division, the resource groups'
- * limits (without them nothing can be processed: the modem's own commands to the IPA would never
- * complete, and its answer to INIT_DRIVER never come), and the default route. Nothing of the
- * application processor's own pipes: there is no data path on this side yet.
+ * What Android's / Linux's IPA driver programs into the IPA after its firmware starts and before the
+ * modem boots (v4.11 on redwood, v5.0+ layout/registers on mona per ipa_reg-v5.0.c & ipa_data-v5.0.c).
  */
 #define IPA_COMP_CFG            0x3c
 #define IPA_ROUTE               0x48
@@ -1894,6 +1932,23 @@ ipa_memory_init(void)
 #define IPA_SRC_RSRC_GRP_23(n)  (0x404 + 0x20 * (n))
 #define IPA_DST_RSRC_GRP_01(n)  (0x500 + 0x20 * (n))
 #define IPA_DST_RSRC_GRP_23(n)  (0x504 + 0x20 * (n))
+/* IPA v5.0+ register offsets (motorola-kernel/drivers/net/ipa/reg/ipa_reg-v5.0.c) */
+#define IPA5_COMP_CFG           0x2c
+#define IPA5_ROUTE              0x38
+#define IPA5_QSB_MAX_WRITES     0x54
+#define IPA5_QSB_MAX_READS      0x58
+#define IPA5_IDLE_INDICATION_CFG 0x4a8
+#define IPA5_QTIME_TIMESTAMP_CFG 0x4ac
+#define IPA5_TIMERS_XO_CLK_DIV_CFG 0x4b0
+#define IPA5_TIMERS_PULSE_GRAN_CFG 0x4b4
+#define IPA5_SRC_RSRC_GRP_01(n) (0x500 + 0x20 * (n))
+#define IPA5_SRC_RSRC_GRP_23(n) (0x504 + 0x20 * (n))
+#define IPA5_SRC_RSRC_GRP_45(n) (0x508 + 0x20 * (n))
+#define IPA5_SRC_RSRC_GRP_67(n) (0x50c + 0x20 * (n))
+#define IPA5_DST_RSRC_GRP_01(n) (0x600 + 0x20 * (n))
+#define IPA5_DST_RSRC_GRP_23(n) (0x604 + 0x20 * (n))
+#define IPA5_DST_RSRC_GRP_45(n) (0x608 + 0x20 * (n))
+#define IPA5_DST_RSRC_GRP_67(n) (0x60c + 0x20 * (n))
 #define RSRC(xmin, xmax, ymin, ymax) ((uint32_t)(xmin) | (uint32_t)(xmax) << 8 | (uint32_t)(ymin) << 16 | (uint32_t)(ymax) << 24)
 
 static void
@@ -1903,6 +1958,62 @@ ipa_hardware_init(void)
 	uint32_t value;
 
 	need(&ipa_regs);
+	if (mpss_mona) {
+		/* ipa_data-v5.0.c:50-60: QSB max writes/reads = 0 (hardware max) */
+		wr(ipa_regs.base + IPA5_QSB_MAX_WRITES, 0);
+		wr(ipa_regs.base + IPA5_QSB_MAX_READS, 0);
+		/* ipa_main.c:368-413 + ipa_reg.h:305-307: divider 192 (0xbf), Qtime shifts 14/14/24, GRAN 0=100us(3) 1=1ms(4) 2=10ms(5) 3=10ms(5) */
+		wr(ipa_regs.base + IPA5_TIMERS_XO_CLK_DIV_CFG, 0);
+		wr(ipa_regs.base + IPA5_QTIME_TIMESTAMP_CFG, 0x180e8e);
+		wr(ipa_regs.base + IPA5_TIMERS_PULSE_GRAN_CFG, 0xb63);
+		wr(ipa_regs.base + IPA5_TIMERS_XO_CLK_DIV_CFG, 0xbf);
+		wr(ipa_regs.base + IPA5_TIMERS_XO_CLK_DIV_CFG, 0x800000bf);
+		value = rd(ipa_regs.base + IPA5_COMP_CFG);
+		wr(ipa_regs.base + IPA5_COMP_CFG, value | 1u << 7 | 1u << 8);
+		wr(ipa_regs.base + IPA5_IDLE_INDICATION_CFG, 256);
+		/* ipa_data-v5.0.c:185-278: groups 0 (UL), 1 (DL), 4 (URLLC), 5 (U_RX_QC), dst 6 (DRB_IP) */
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_01(0), RSRC(3, 9, 4, 10));
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_23(0), 0);
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_45(0), RSRC(1, 63, 0, 63));
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_67(0), 0);
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_01(1), RSRC(9, 9, 12, 12));
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_23(1), 0);
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_45(1), RSRC(10, 10, 0, 0));
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_67(1), 0);
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_01(2), RSRC(9, 9, 24, 24));
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_23(2), 0);
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_45(2), RSRC(20, 20, 0, 0));
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_67(2), 0);
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_01(3), RSRC(0, 63, 0, 63));
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_23(3), 0);
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_45(3), RSRC(1, 63, 0, 63));
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_67(3), 0);
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_01(4), RSRC(22, 22, 16, 16));
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_23(4), 0);
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_45(4), RSRC(16, 16, 0, 0));
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_67(4), 0);
+		wr(ipa_regs.base + IPA5_DST_RSRC_GRP_01(0), RSRC(6, 6, 5, 5));
+		wr(ipa_regs.base + IPA5_DST_RSRC_GRP_23(0), 0);
+		wr(ipa_regs.base + IPA5_DST_RSRC_GRP_45(0), 0);
+		wr(ipa_regs.base + IPA5_DST_RSRC_GRP_67(0), RSRC(39, 39, 0, 0));
+		wr(ipa_regs.base + IPA5_DST_RSRC_GRP_01(1), RSRC(0, 3, 0, 3));
+		wr(ipa_regs.base + IPA5_DST_RSRC_GRP_23(1), 0);
+		wr(ipa_regs.base + IPA5_DST_RSRC_GRP_45(1), 0);
+		wr(ipa_regs.base + IPA5_DST_RSRC_GRP_67(1), 0);
+		wr(ipa_regs.base + IPA5_DST_RSRC_GRP_01(2), RSRC(0, 63, 0, 63));
+		wr(ipa_regs.base + IPA5_DST_RSRC_GRP_23(2), 0);
+		wr(ipa_regs.base + IPA5_DST_RSRC_GRP_45(2), 0);
+		wr(ipa_regs.base + IPA5_DST_RSRC_GRP_67(2), 0);
+		/* ipa_reg-v5.0.c:87-97 + ipa_data-v5.0.c:89: DEF_PIPE=16, FRAG_DEF_PIPE=16, HDR_TABLE=1, RETAIN_HDR=1 */
+		wr(ipa_regs.base + IPA5_ROUTE, 16u | 16u << 8 | 1u << 26 | 1u << 27);
+		settle();
+		printf("mpss: ipa: v5 hardware set up: QSB %#x %#x, COMP_CFG %#x, idle %#x, route %#x, dst sectors %#x %#x\n",
+		    rd(ipa_regs.base + IPA5_QSB_MAX_WRITES), rd(ipa_regs.base + IPA5_QSB_MAX_READS),
+		    rd(ipa_regs.base + IPA5_COMP_CFG), rd(ipa_regs.base + IPA5_IDLE_INDICATION_CFG),
+		    rd(ipa_regs.base + IPA5_ROUTE), rd(ipa_regs.base + IPA5_DST_RSRC_GRP_01(0)),
+		    rd(ipa_regs.base + IPA5_DST_RSRC_GRP_67(0)));
+		return;
+	}
 	/* QSB: 12 outstanding writes, 13 reads of 120 beats on the DDR master (ipa3_qmb_outstanding[IPA_4_11]) */
 	value = rd(ipa_regs.base + IPA_QSB_MAX_WRITES);
 	wr(ipa_regs.base + IPA_QSB_MAX_WRITES, (value & ~0xfu) | 12);
@@ -1958,8 +2069,9 @@ ipa_hardware_init(void)
  * gives the IPA's streams the mask 0, so each takes a match register of its own, with the mask 0,
  * both sending to the one context.
  */
-#define IPA_STREAM              0x480u
-#define IPA_STREAM_UC           0x482u          /* the IPA's microcontroller: its own match register */
+/* redwood: 0x480/0x482; mona DT /soc/qcom,ipa@3e00000/ipa_smmu_{ap,uc}: 0x4a0/0x4a2 */
+#define IPA_STREAM              (mpss_mona ? 0x4a0u : 0x480u)
+#define IPA_STREAM_UC           (mpss_mona ? 0x4a2u : 0x482u) /* the IPA's microcontroller: its own match register */
 #define IPA_SPACE_BASE          0x80000000ull   /* a gigabyte from here, as it is */
 #define IPA_IMEM                0x14600000ull   /* the 2 MB block that holds 0x146a8000 */
 static struct block apps_smmu = { "apps smmu", 0x15000000, 0x2000 };
@@ -2188,11 +2300,15 @@ ipa_firmware_load(void)
 	int32_t result;
 	bool ok = false;
 
+	const char *fw_base = mpss_mona ? "ipa_fws" : "yupik_ipa_fws";
+	char hdr_name[32];
+
 	PE_parse_boot_argn("modem_ipa_fw_at", &ipa_fw_memory, sizeof(ipa_fw_memory));
-	ipa_fw_size = ipa_fw_memory == 0x8b700000u ? 0x1a000u : 0xa000u;
+	ipa_fw_size = mpss_mona ? (ipa_fw_memory == 0x89e00000u ? 0x1a000u : 0xa000u) :
+	    (ipa_fw_memory == 0x8b700000u ? 0x1a000u : 0xa000u);
 	announce("turn the IPA's clock on (RPMh), load the IPA's firmware (image 15) into its memory and have TrustZone start it, as "
 	    "Android does before the modem");
-	printf("mpss: %u: the IPA's image goes at %#x (%#x bytes allowed)\n", step, ipa_fw_memory, ipa_fw_size);
+	printf("mpss: %u: the IPA's image (%s) goes at %#x (%#x bytes allowed)\n", step, fw_base, ipa_fw_memory, ipa_fw_size);
 	if (!ipa_clock(true)) {
 		printf("mpss: %u: the IPA's clock is not on: its firmware is not loaded (a start without the clock ends the kernel)\n", step);
 		return false;
@@ -2200,14 +2316,15 @@ ipa_firmware_load(void)
 	if (!option("modem_ipa_smmu_off")) {
 		ipa_space_on();
 	}
-	header = root_file("image/yupik_ipa_fws.mdt", &header_size);
+	snprintf(hdr_name, sizeof(hdr_name), "image/%s.mdt", fw_base);
+	header = root_file(hdr_name, &header_size);
 	if (header == NULL) {
-		printf("mpss: %u: no fw/image/yupik_ipa_fws.mdt: the IPA's firmware is not loaded\n", step);
+		printf("mpss: %u: no fw/%s: the IPA's firmware is not loaded\n", step, hdr_name);
 		return false;
 	}
 	count = header_size >= 52 ? header[44] | header[45] << 8 : 0;
 	if (memcmp(header, "\177ELF\1", 5) != 0 || count == 0 || count > 8 || 52 + 32 * count > header_size) {
-		printf("mpss: %u: yupik_ipa_fws.mdt is not such a header (%u segments)\n", step, count);
+		printf("mpss: %u: %s.mdt is not such a header (%u segments)\n", step, fw_base, count);
 		goto out;
 	}
 	/* (the image is relocatable, bit 27 of the flags: its addresses count from the lowest, which goes at the region's start) */
@@ -2242,7 +2359,7 @@ ipa_firmware_load(void)
 			goto out;
 		}
 		if (segments[i].file_size != 0) {
-			snprintf(name, sizeof(name), "image/yupik_ipa_fws.b%02u", i);
+			snprintf(name, sizeof(name), "image/%s.b%02u", fw_base, i);
 			segment_file[i] = root_file(name, &segment_size[i]);
 			if (segment_file[i] == NULL || segment_size[i] != segments[i].file_size) {
 				printf("mpss: %u: fw/%s: %s\n", step, name, segment_file[i] == NULL ? "not there" : "not the size the header says");
@@ -2303,8 +2420,11 @@ ipa_firmware_load(void)
 	 * firmware runs (24 October: the modem's IPA_CTL task never answers, as if GSI answered nothing).
 	 */
 	for (uint32_t i = 0; i < count; i++) {
+		uint32_t vaddr_lo = mpss_mona ? 0x03e00000u : 0x01e00000u;
+		uint32_t vaddr_hi = mpss_mona ? 0x04000000u : 0x01f00000u;
+
 		if (segments[i].type == 1 && !MDT_HASH(segments[i].flags) && segment_file[i] != NULL && segments[i].file_size >= 16 &&
-		    segments[i].vaddr >= 0x01e00000u && segments[i].vaddr < 0x01f00000u) {
+		    segments[i].vaddr >= vaddr_lo && segments[i].vaddr < vaddr_hi) {
 			struct block iram = { "ipa iram", segments[i].vaddr & ~0xfffu, 0x8000 };
 			uint32_t n = segments[i].file_size < 256 ? segments[i].file_size : 256, same = 0, first[4];
 
@@ -2324,7 +2444,7 @@ ipa_firmware_load(void)
 		}
 	}
 	{
-		struct block gsi = { "gsi", 0x01e04000, 0xc000 };       /* GSI_CFG at 0, MCS_CFG at 0xb000 (the panic of cycle 26: 0x1000 mapped) */
+		struct block gsi = { "gsi", mpss_mona ? 0x03e04000 : 0x01e04000, 0xc000 }; /* GSI_CFG at 0, MCS_CFG at 0xb000 */
 
 		need(&gsi);
 		tell("mpss: %u: GSI_CFG %#x (bit 0 GSI enable, 1 MCS enable, 2 double MCS clock, 3 uC is MCS, 4 power collapse, 5 bypass matrix off, "
@@ -3610,7 +3730,8 @@ rmtfs_load(void)
  * no-map: nothing of ours uses it, and the CDSP is never started here), through an uncached
  * window, as the modem reads it.
  */
-#define RMTFS_BUFFER_PA         0x9c700000ull
+/* redwood: cdsp@9c700000; mona DT: /reserved-memory/cdsp_region@89400000 (10 MB no-map, CDSP unused) */
+#define RMTFS_BUFFER_PA         (mpss_mona ? 0x89400000ull : 0x9c700000ull)
 
 static bool
 rmtfs_buffer_make(void)
@@ -4857,14 +4978,13 @@ ipa_client_receive(__unused void *context, uint32_t node, uint32_t port, const v
 	}
 }
 
-/* The IPA's local memory as IPA v4.11 lays it out (Linux: ipa_data-v4.11.c), told to the modem. */
+/* The IPA's local memory as IPA v4.11 (redwood) or IPA v5.0+ (mona: ipa_data-v5.0.c) lays it out, told to the modem. */
 static void
 ipa_init_driver(void)
 {
 	uint8_t packet[200];
 	unsigned at = 7;
-	uint32_t routes = 8;                    /* the route tables' entries the modem may use: indices 0..7 of 15 (Android's driver:
-	                                         * v4_modem_rt_index_hi 7; its log "num_indices 7"); modem_ipa_routes=N */
+	uint32_t routes = mpss_mona ? 11 : 8;   /* v5.0: modem_route_count = 11; v4.11: 8; modem_ipa_routes=N */
 	const uint32_t o = ipa_mem_offset;
 
 	PE_parse_boot_argn("modem_ipa_routes", &routes, sizeof(routes));
@@ -4875,20 +4995,28 @@ ipa_init_driver(void)
 	packet[2] = (uint8_t)(ipa_transaction >> 8);
 	packet[3] = IPA_QMI_INIT_DRIVER;
 	packet[4] = 0;
-	at += qmi_put_u32(packet + at, 0x10, 3);                                /* platform: 3 = MSM Android (Android's log: "platform_type 3"; 1 is a data card) */
-	at += qmi_put_pair(packet + at, 0x11, o + 0x0688, o + 0x0688 + 0x0240 - 1); /* the modem's headers */
-	at += qmi_put_pair(packet + at, 0x12, o + 0x0508, routes - 1);          /* IPv4 routes */
-	at += qmi_put_pair(packet + at, 0x13, o + 0x0608, routes - 1);          /* IPv6 routes */
-	at += qmi_put_u32(packet + at, 0x14, o + 0x0308);                       /* IPv4 filters */
-	at += qmi_put_u32(packet + at, 0x15, o + 0x0408);                       /* IPv6 filters */
-	at += qmi_put_pair(packet + at, 0x16, o + 0x27d8, 0x800);               /* the modem's own region (Android: modem_ofst 0x27d8, 0x800) */
-	at += qmi_put_u32(packet + at, 0x17, 16);                               /* our endpoint for its control messages (AP_MODEM_RX) */
+	at += qmi_put_u32(packet + at, 0x10, 3);                                /* platform: 3 = MSM Android */
+	if (mpss_mona) {
+		at += qmi_put_pair(packet + at, 0x11, o + 0x1708, o + 0x1708 + 0x0240 - 1); /* MODEM_HEADER */
+		at += qmi_put_pair(packet + at, 0x12, o + 0x1528, routes - 1);              /* V4_ROUTE */
+		at += qmi_put_pair(packet + at, 0x13, o + 0x1668, routes - 1);              /* V6_ROUTE */
+		at += qmi_put_u32(packet + at, 0x14, o + 0x1308);                           /* V4_FILTER */
+		at += qmi_put_u32(packet + at, 0x15, o + 0x1408);                           /* V6_FILTER */
+		at += qmi_put_pair(packet + at, 0x16, o + 0x3898, 0x0d48);                  /* MODEM */
+		at += qmi_put_u32(packet + at, 0x17, 23);                                   /* ctrl_comm_dest_end_pt: AP_MODEM_RX (23) */
+	} else {
+		at += qmi_put_pair(packet + at, 0x11, o + 0x0688, o + 0x0688 + 0x0240 - 1); /* the modem's headers */
+		at += qmi_put_pair(packet + at, 0x12, o + 0x0508, routes - 1);              /* IPv4 routes */
+		at += qmi_put_pair(packet + at, 0x13, o + 0x0608, routes - 1);              /* IPv6 routes */
+		at += qmi_put_u32(packet + at, 0x14, o + 0x0308);                           /* IPv4 filters */
+		at += qmi_put_u32(packet + at, 0x15, o + 0x0408);                           /* IPv6 filters */
+		at += qmi_put_pair(packet + at, 0x16, o + 0x27d8, 0x800);                   /* the modem's own region */
+		at += qmi_put_u32(packet + at, 0x17, 16);                                   /* our endpoint for its control messages (AP_MODEM_RX) */
+	}
 	{
 		/*
 		 * TLV 0x18 is "is_ssr_bootup" to Android's driver (skip_uc_load to Linux's): whether the modem is
-		 * being restarted with the IPA's microcontroller already loaded. Android leaves it out on the first
-		 * boot (its log: "is_ssr_bootup 0", not sent), and the modem then loads the microcontroller itself
-		 * (its "booted" events follow the answer). Sent as 1 with modem_ipa_skip_uc=1 only.
+		 * being restarted with the IPA's microcontroller already loaded. Sent as 1 with modem_ipa_skip_uc=1 only.
 		 */
 		uint32_t skip = 0;
 
@@ -4900,15 +5028,27 @@ ipa_init_driver(void)
 			packet[at++] = 1;
 		}
 	}
-	at += qmi_put_pair(packet + at, 0x19, o + 0x0ad0, o + 0x0ad0 + 0x0ac0 - 1); /* the modem's processing contexts (Android: 0xad0, 0xac0) */
-	at += qmi_put_pair(packet + at, 0x1b, o + 0x0488, routes - 1);          /* hashed IPv4 routes */
-	at += qmi_put_pair(packet + at, 0x1c, o + 0x0588, routes - 1);          /* hashed IPv6 routes */
-	at += qmi_put_u32(packet + at, 0x1d, o + 0x0288);                       /* hashed IPv4 filters */
-	at += qmi_put_u32(packet + at, 0x1e, o + 0x0388);                       /* hashed IPv6 filters */
-	at += qmi_put_u32(packet + at, 0x1f, o + 0x1d00);                       /* the modem's quota statistics (Android: stats_quota_q6 0x1d00, 0x30) */
-	at += qmi_put_u32(packet + at, 0x20, 0x30);
-	at += qmi_put_u32(packet + at, 0x21, o + 0x27b0);                       /* drop statistics (Android: stats_drop 0x27b0, 0x20) */
-	at += qmi_put_u32(packet + at, 0x22, 0x20);
+	if (mpss_mona) {
+		at += qmi_put_pair(packet + at, 0x19, o + 0x1b40, o + 0x1b40 + 0x0b20 - 1); /* MODEM_PROC_CTX */
+		at += qmi_put_pair(packet + at, 0x1b, o + 0x1488, routes - 1);              /* V4_ROUTE_HASHED */
+		at += qmi_put_pair(packet + at, 0x1c, o + 0x15c8, routes - 1);              /* V6_ROUTE_HASHED */
+		at += qmi_put_u32(packet + at, 0x1d, o + 0x1288);                           /* V4_FILTER_HASHED */
+		at += qmi_put_u32(packet + at, 0x1e, o + 0x1388);                           /* V6_FILTER_HASHED */
+		at += qmi_put_u32(packet + at, 0x1f, o + 0x2868);                           /* STATS_QUOTA_MODEM */
+		at += qmi_put_u32(packet + at, 0x20, o + 0x0060);
+		at += qmi_put_u32(packet + at, 0x21, o + 0x3870);                           /* STATS_DROP */
+		at += qmi_put_u32(packet + at, 0x22, o + 0x0020);
+	} else {
+		at += qmi_put_pair(packet + at, 0x19, o + 0x0ad0, o + 0x0ad0 + 0x0ac0 - 1); /* the modem's processing contexts */
+		at += qmi_put_pair(packet + at, 0x1b, o + 0x0488, routes - 1);              /* hashed IPv4 routes */
+		at += qmi_put_pair(packet + at, 0x1c, o + 0x0588, routes - 1);              /* hashed IPv6 routes */
+		at += qmi_put_u32(packet + at, 0x1d, o + 0x0288);                           /* hashed IPv4 filters */
+		at += qmi_put_u32(packet + at, 0x1e, o + 0x0388);                           /* hashed IPv6 filters */
+		at += qmi_put_u32(packet + at, 0x1f, o + 0x1d00);                           /* the modem's quota statistics */
+		at += qmi_put_u32(packet + at, 0x20, 0x30);
+		at += qmi_put_u32(packet + at, 0x21, o + 0x27b0);                           /* drop statistics */
+		at += qmi_put_u32(packet + at, 0x22, 0x20);
+	}
 	packet[5] = (uint8_t)(at - 7);
 	packet[6] = (uint8_t)((at - 7) >> 8);
 	printf("mpss: ipa: about to ask the modem's IPA driver (node %u port %u) to initialize with the IPA's memory layout (%u bytes, "
@@ -6164,6 +6304,23 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 	thread_terminate(current_thread());
 }
 
+static void
+mpss_apply_platform(void)
+{
+	if (!mpss_mona) {
+		return;
+	}
+	ipcc.phys = 0x0ed18000;         /* dt: /soc/qcom,ipcc@ed18000 */
+	rsc.phys = 0x17a20000;          /* dt: /soc/rsc@17a00000/drv@2 */
+	mpss_memory = 0x8bc00000u;      /* dt: /reserved-memory/mpss_region@8bc00000 */
+	mpss_memory_size = 0x0e600000u;
+	ipa_fw_memory = 0x89e10000u;    /* dt: /reserved-memory/ipa_gsi_region@89e10000 */
+	ipa_regs.phys = 0x03f40000;     /* dt: 0x03e00000 + qcom,ipa-cfg-offset 0x00140000 */
+	ipa_sram.phys = 0x03f50000;     /* ipa_regs + 0x10000 (uC IRAM at +0x41000 matches) */
+	ipa_sram.size = 0x8000;         /* covers IPA v5.x local memory (0x5000+) */
+	gsi_ee0.phys = 0x03e29000;      /* dt: gsi 0x03e04000 + EE0 0x25000 (gsi_reg-v5.0.c) */
+}
+
 /* Called while the system starts (bsd/dev/hakios.input.c), after the Wi-Fi's start has been set going. */
 void
 hakios_mpss_init(void)
@@ -6175,9 +6332,15 @@ hakios_mpss_init(void)
 	if (last_step == 0 && (!PE_parse_boot_argn("modem", &on, sizeof(on)) || on != 1)) {
 		return;
 	}
-	if (pe_arm_get_soc_base_phys() != HAKIOS_SOC_BASE) {
+	mpss_mona = mpss_is_mona();
+	if (!mpss_mona && pe_arm_get_soc_base_phys() != HAKIOS_SOC_BASE) {
 		printf("mpss: modem=1 and modem_step=N are for the phone's modem, and this is not the phone\n");
 		return;
+	}
+	mpss_apply_platform();
+	if (mpss_mona) {
+		tell("mpss: platform mona (SM6475 / parrot), mpss %#x (%#x bytes), ipa %#llx\n", mpss_memory, mpss_memory_size,
+		    (uint64_t)ipa_regs.phys);
 	}
 	if (last_step == 0) {
 		/* all of it, on a thread of its own, and left up */

@@ -85,6 +85,8 @@ static char     loader_log_scratch[LOADER_LOG_RING];
 static uint32_t loader_log_lock;
 
 static void loader_log_put_locked(char c);
+static void loader_log_clean_written(void);
+static void persist_commit(void);
 
 void
 loader_log_putc(char c)
@@ -101,6 +103,10 @@ loader_log_putc(char c)
 		locked = os_atomic_cmpxchg(&loader_log_lock, 0, 1, acquire);
 	}
 	loader_log_put_locked(c);
+	if (c == '\n') {
+		loader_log_clean_written();
+		persist_commit();
+	}
 	if (locked) {
 		os_atomic_store(&loader_log_lock, 0, release);
 	}
@@ -129,20 +135,126 @@ loader_log_line(const char *line)
 			loader_log_put_locked(*line);
 		}
 	}
+	loader_log_clean_written();
+	persist_commit();
 	if (locked) {
 		os_atomic_store(&loader_log_lock, 0, release);
 	}
 	__builtin_arm_wsr64("DAIF", daif);
 }
 
+/*
+ * Each cache line of the log written to, cleaned to memory once the line of text is in (dc cvac): a
+ * reset keeps the RAM but not the caches, and the loader of the next run rescues the log from RAM
+ * (its "hakios-previous-log"); the bookkeeping words too.
+ */
+static char    *loader_log_dirty_from, *loader_log_dirty_to;
+
+/*
+ * mona: the log also goes into a ring in Android's ramoops region (0xae000000, reserved, no-map, out of
+ * every bootloader's way), through an uncached mapping: what was said up to a reset is in RAM, whatever
+ * the caches held. The next run's loader hands it to its kernel ("hakios-previous-log"). Started by
+ * hakios_persist_log_start() (bsd/dev/hakios.input.c) once mappings can be made; boot-arg persist_log=0: not.
+ */
+#define PERSIST_LOG_PA          0xae000000ULL
+#define PERSIST_LOG_RING        0x20000u
+#define PERSIST_LOG_MAGIC       0x474c545352504b48ULL   /* "HKPRSTLG" */
+struct persist_log_header {
+	uint64_t magic;
+	uint32_t size, pos, wrapped, reserved[11];      /* (64 bytes, then the ring) */
+};
+static volatile struct persist_log_header *persist_hdr;
+static volatile char *persist_ring;
+static uint32_t persist_pos;
+
+void hakios_persist_log_start(void);
+
+void
+hakios_persist_log_start(void)
+{
+	uint32_t wanted = 0;	/* (off: no RAM of this phone keeps its contents over a reset -- 2026-12-06) */
+	vm_offset_t va;
+
+	PE_parse_boot_argn("persist_log", &wanted, sizeof(wanted));
+	if (!wanted || persist_hdr != NULL) {
+		return;
+	}
+	va = ml_io_map(PERSIST_LOG_PA, sizeof(struct persist_log_header) + PERSIST_LOG_RING);
+	if (va == 0) {
+		return;
+	}
+	persist_ring = (volatile char *)(va + sizeof(struct persist_log_header));
+	((volatile struct persist_log_header *)va)->magic = 0;
+	((volatile struct persist_log_header *)va)->size = PERSIST_LOG_RING;
+	((volatile struct persist_log_header *)va)->pos = 0;
+	((volatile struct persist_log_header *)va)->wrapped = 0;
+	persist_pos = 0;
+	__asm__ volatile ("dsb sy" : : : "memory");
+	((volatile struct persist_log_header *)va)->magic = PERSIST_LOG_MAGIC;
+	__asm__ volatile ("dsb sy" : : : "memory");
+	persist_hdr = (volatile struct persist_log_header *)va;
+	printf("persist_log: the kernel log goes to RAM at %#llx too (%u KB ring), for the next run after a reset\n",
+	    PERSIST_LOG_PA, PERSIST_LOG_RING / 1024);
+}
+
+static void
+persist_put(char c)
+{
+	if (persist_hdr == NULL) {
+		return;
+	}
+	persist_ring[persist_pos] = c;
+	if (++persist_pos == PERSIST_LOG_RING) {
+		persist_pos = 0;
+		persist_hdr->wrapped = 1;
+	}
+}
+
+static void
+persist_commit(void)
+{
+	if (persist_hdr != NULL) {
+		persist_hdr->pos = persist_pos;
+		__asm__ volatile ("dsb sy" : : : "memory");
+	}
+}
+
+static void
+loader_log_note_written(char *at)
+{
+	if (loader_log_dirty_from == NULL || at < loader_log_dirty_from || at > loader_log_dirty_to + 64) {
+		loader_log_clean_written();
+		loader_log_dirty_from = at;
+	}
+	loader_log_dirty_to = at;
+}
+
+static void
+loader_log_clean_written(void)
+{
+	if (loader_log_dirty_from != NULL) {
+		for (uintptr_t a = (uintptr_t)loader_log_dirty_from & ~(uintptr_t)63; a <= (uintptr_t)loader_log_dirty_to; a += 64) {
+			__asm__ volatile ("dc cvac, %0" : : "r" (a) : "memory");
+		}
+		__asm__ volatile ("dc cvac, %0" : : "r" (&loader_log_len) : "memory");
+		__asm__ volatile ("dc cvac, %0" : : "r" (&loader_log_ring_at) : "memory");
+		__asm__ volatile ("dc cvac, %0" : : "r" (&loader_log_wrapped) : "memory");
+		__asm__ volatile ("dsb sy" : : : "memory");
+	}
+	loader_log_dirty_from = loader_log_dirty_to = NULL;
+}
+
 static void
 loader_log_put_locked(char c)
 {
+	persist_put(c);
 	if (loader_log_linear || loader_log_len < LOADER_LOG_HEAD) {
 		if (loader_log_len < LOADER_LOG_SIZE) {
+			loader_log_note_written(&loader_log[loader_log_len]);
 			loader_log[loader_log_len++] = c;
 		}
 	} else {
+		loader_log_note_written(&loader_log[LOADER_LOG_HEAD + loader_log_ring_at]);
 		loader_log[LOADER_LOG_HEAD + loader_log_ring_at] = c;
 		if (++loader_log_ring_at == LOADER_LOG_RING) {
 			loader_log_ring_at = 0;

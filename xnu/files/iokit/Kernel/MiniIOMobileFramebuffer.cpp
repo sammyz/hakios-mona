@@ -38,6 +38,7 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 #include "MiniIOSurface.h"
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
+extern "C" void hakios_cpufreq_boost(uint32_t ms);       /* bsd/dev/hakios.cpufreq.c */
 
 /* IOConnectCallMethod selectors of the framebuffer user client (iOS 16.5) */
 enum {
@@ -870,6 +871,12 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 		hakios_tl("tl: s %u at %llu\n", swapWord(swap, SWAP_ID), micros(now));
 	}
 	IOLockLock(fSwapLock);
+	uint64_t quick;
+
+	nanoseconds_to_absolutetime(50 * NSEC_PER_MSEC, &quick);
+	if (fSwapTime != 0 && now - fSwapTime < quick) {
+		hakios_cpufreq_boost(200);      /* an animation: frames one after the other */
+	}
 	fStatSwapsLate += fSwapTime != 0 && now - fSwapTime > period && now - fSwapTime < pause;
 	fSwapTime = now;
 	fStatHeld += fSwapsWaiting >= swapQueue();

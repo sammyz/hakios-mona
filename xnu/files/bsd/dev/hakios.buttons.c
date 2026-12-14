@@ -48,6 +48,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #include <sys/hakios.input.h>
 #include <sys/systm.h>
 
@@ -124,6 +125,42 @@ wr(vm_offset_t address, uint32_t value)
 static vm_offset_t arb_core, arb_cnfg, arb_observer;
 
 /*
+ * mona (Moto G Stylus 2025, SM7435; dt: qcom,spmi@c42d000, bus 0): an arbiter of version 7 -- the
+ * channel table at core + 0x2000, the owners at cnfg + 4 per channel, an observer channel every
+ * 0x20 bytes, 0x8000 per system, up to 1024 channels (Linux spmi-pmic-arb.c, the _v7 functions).
+ * Power and volume down are the same PMK8350's; volume up is GPIO1 of the PM6450 (slave 1, 0x8800;
+ * dt: gpio_keys/vol_up = <&pm6450_gpios 1 ...> -- PMIC GPIO numbers in the dt count from 1, Linux's
+ * pmic_gpio_of_xlate; GPIO2 at 0x8900 was tried first and never went low).
+ */
+static bool buttons_mona;
+static uint64_t arb_core_phys = ARB_CORE_PHYS, arb_cnfg_phys = ARB_CNFG_PHYS, arb_observer_phys = ARB_OBSERVER_PHYS;
+static uint64_t arb_core_size = ARB_CORE_SIZE, arb_observer_size = ARB_OBSERVER_SIZE;
+
+static bool
+is_mona(void)
+{
+	DTEntry entry = NULL;
+	const void *prop = NULL;
+	unsigned int size = 0;
+
+	return SecureDTLookupEntry(NULL, "/arm-io", &entry) == kSuccess && entry != NULL &&
+	       SecureDTGetProperty(entry, "device_type", &prop, &size) == kSuccess && prop != NULL && size >= 5 &&
+	       strncmp((const char *)prop, "mona", 4) == 0 && ((const char *)prop)[4] == '\0';
+}
+
+static uint32_t
+arb_channel_at(uint32_t n)
+{
+	return buttons_mona ? 0x2000 + 4 * n : ARB_CHANNEL(n);
+}
+
+static uint32_t
+arb_owner_at(uint32_t n)
+{
+	return buttons_mona ? 4 * n : ARB_OWNER(n);
+}
+
+/*
  * One transfer at a time through the arbiter for this system, whoever asks (the flashlight's
  * driver, bsd/dev/hakios.torch.c, as well): with two at once the arbiter drops one ("the transfer
  * was dropped"), as Linux never lets happen (one lock for the bus).
@@ -148,9 +185,12 @@ struct peripheral {
 	uint16_t        id;             /* slave << 8 | peripheral: the high byte of its register addresses */
 	uint16_t        channel;
 	bool            found;
+	uint8_t         owner;          /* the system that may write through `channel` */
 };
 static struct peripheral pon = { .name = "the PMK8350's power-on block", .id = 0x013 };          /* registers 0x1300 of slave 0 */
 static struct peripheral pin = { .name = "GPIO6 of the PM7325", .id = 0x18d };                   /* registers 0x8d00 of slave 1 */
+static struct peripheral sdam = { .name = "the PMK8350's SDAM 0x7100", .id = 0x071 };            /* mona: the reboot reason */
+static struct peripheral pon_pbs = { .name = "the PMK8350's PON (PBS half) 0x0800", .id = 0x008 }; /* mona: why it last reset */
 
 /* How the reads have gone: said once a minute. */
 static struct {
@@ -164,7 +204,8 @@ static struct {
 static const char *
 spmi_read(const struct peripheral *p, uint8_t reg, uint8_t *bytes, uint32_t count)
 {
-	vm_offset_t channel = arb_observer + 0x10000UL * ARB_SYSTEM + 0x80UL * p->channel;
+	vm_offset_t channel = buttons_mona ? arb_observer + 0x8000UL * ARB_SYSTEM + 0x20UL * p->channel :
+	    arb_observer + 0x10000UL * ARB_SYSTEM + 0x80UL * p->channel;
 	uint64_t start = mach_absolute_time(), now, interval, taken;
 	uint32_t status, data[2];
 	const char *problem = NULL;
@@ -214,17 +255,18 @@ static void
 find_channel(struct peripheral *p, uint32_t channels)
 {
 	for (uint32_t n = 0; n < channels; n++) {
-		uint32_t map = rd(arb_core + ARB_CHANNEL(n)), owner;
+		uint32_t map = rd(arb_core + arb_channel_at(n)), owner;
 
 		if (map == 0 || ((map >> 8) & 0xfff) != p->id) {
 			continue;
 		}
-		owner = rd(arb_cnfg + ARB_OWNER(n)) & 7;
+		owner = rd(arb_cnfg + arb_owner_at(n)) & 7;
 		printf("buttons: channel %u is %s (%#x); written by system %u%s\n", n, p->name, map, owner,
 		    (map & ARB_CHANNEL_INTERRUPTS) ? ", which also gets its interrupts" : "");
 		if (!p->found || owner == ARB_SYSTEM) {
 			p->found = true;
 			p->channel = (uint16_t)n;
+			p->owner = (uint8_t)owner;
 		}
 	}
 	if (!p->found) {
@@ -291,6 +333,28 @@ now_text(char *text, size_t size, uint64_t now)
 	    (unsigned)(seconds / 3600 % 24), (unsigned)(seconds / 60 % 60), (unsigned)(seconds % 60), (unsigned)(micro / 1000));
 }
 
+/*
+ * buttons_show=1: every press redraws the GPU driver's big panel with the presses of each key and
+ * which keys are watched (BTN: 1 power, 2 volume up, 4 volume down) -- for a phone whose log
+ * cannot be read while it runs.
+ */
+extern void hakios_big_note(unsigned line, const char *label, uint32_t value);
+static uint32_t buttons_show;
+static uint32_t vup_diag[3];
+
+static void
+buttons_show_counts(void)
+{
+	hakios_big_note(1, "PWR=", power.presses);
+	hakios_big_note(2, "VUP=", volume_up.presses);
+	hakios_big_note(3, "VDN=", volume_down.presses);
+	hakios_big_note(4, "BTN=", (power.usable ? 1 : 0) | (volume_up.usable ? 2 : 0) | (volume_down.usable ? 4 : 0));
+	vup_diag[0] = (pin.found ? 1u << 24 : 0) | pin.channel;
+	hakios_big_note(5, "VCH=", vup_diag[0]);        /* volume up's channel: found << 24 | number */
+	hakios_big_note(6, "VTY=", vup_diag[1]);        /* its type << 8 | subtype */
+	hakios_big_note(7, "VPN=", vup_diag[2]);        /* mode | pull << 8 | enabled << 16 | level << 24 */
+}
+
 static void
 button_look(struct button *b, bool pressed)
 {
@@ -323,6 +387,9 @@ button_look(struct button *b, bool pressed)
 		printf("buttons: %s released at %s, after %llu ms\n", b->name, when, held / NSEC_PER_MSEC);
 	}
 	hakios_touch_post(pressed ? HAKIOS_BUTTON_DOWN : HAKIOS_BUTTON_UP, b->record, 0, 0);
+	if (pressed && buttons_show) {
+		buttons_show_counts();
+	}
 }
 
 /* One look at both peripherals. */
@@ -371,6 +438,9 @@ identify(const struct peripheral *p, uint8_t type, uint8_t subtype_from, uint8_t
 		return false;
 	}
 	printf("buttons: %s says type %#x, subtype %#x (the read took %llu us)\n", p->name, is[0], is[1], bus.last_ns / 1000);
+	if (p == &pin) {
+		vup_diag[1] = (uint32_t)is[0] << 8 | is[1];
+	}
 	if (is[0] != type || is[1] < subtype_from || is[1] > subtype_to) {
 		printf("buttons: ... which is not what this driver knows (type %#x, subtype %#x to %#x): left alone\n", type,
 		    subtype_from, subtype_to);
@@ -404,6 +474,158 @@ pon_inputs(void)
 	volume_down.last = r[0] & PON_RESIN;
 }
 
+/*
+ * mona only: THE ONE WRITE TO A PMIC this driver makes. Under HakiOS nobody sets volume up's pin
+ * up (on Android, Linux's pinctrl-spmi-gpio does it at boot: dt gpio_keys, bias-pull-up,
+ * input-enable), so it is set up here the same way: pull 30 uA up (0x42 = 0), mode input
+ * (0x40 = 0), enabled (0x46 = 0x80) -- three registers of PM6450 GPIO1 and nothing else, and
+ * only through a channel the arbiter says is ours to write. A reboot puts them back.
+ * Arbiter v7 writes: the channel's page in "chnls" (0xc500000 + 0x1000 per channel), data at
+ * 0x10, the command (0 = extended register write long, register << 4, bytes - 1) at 0x00, the
+ * status at 0x08 (Linux spmi-pmic-arb.c, pmic_arb_write_cmd). Boot-arg buttons_vup_setup=0: not.
+ */
+static const char *
+spmi_write_byte(const struct peripheral *p, uint8_t reg, uint8_t value)
+{
+	static vm_offset_t pages[2];
+	static uint16_t page_channel[2];
+	vm_offset_t page = 0;
+	uint64_t start = mach_absolute_time(), interval;
+	uint32_t status;
+
+	/* (a page per channel: one cached for whichever peripheral came first would send the next one's writes there) */
+	for (unsigned i = 0; i < 2 && page == 0; i++) {
+		if (pages[i] == 0) {
+			pages[i] = ml_io_map(0x0c500000UL + 0x1000UL * p->channel, 0x1000);
+			page_channel[i] = p->channel;
+		}
+		if (page_channel[i] == p->channel) {
+			page = pages[i];
+		}
+	}
+	if (page == 0) {
+		return "no page for the channel";
+	}
+	nanoseconds_to_absolutetime(READ_TIMEOUT_US * (uint64_t)NSEC_PER_USEC, &interval);
+	hakios_spmi_lock();
+	wr(page + 0x10, value);
+	wr(page + 0x00, (uint32_t)reg << 4);
+	do {
+		status = rd(page + 0x08);
+	} while (!(status & STATUS_DONE) && mach_absolute_time() - start < interval);
+	hakios_spmi_unlock();
+	if (!(status & STATUS_DONE)) {
+		return "no answer from the arbiter";
+	}
+	if (status & (STATUS_DENIED | STATUS_FAILURE | STATUS_DROPPED)) {
+		return (status & STATUS_DENIED) ? "the arbiter refuses" : "the write failed";
+	}
+	return NULL;
+}
+
+static bool
+pin_set_up(void)
+{
+	static const uint8_t regs[3] = { GPIO_REG_PULL, GPIO_REG_MODE, GPIO_REG_ENABLE }, values[3] = { 0x00, 0x00, 0x80 };
+	uint32_t allowed = 1;
+
+	PE_parse_boot_argn("buttons_vup_setup", &allowed, sizeof(allowed));
+	if (!allowed || !pin.found || pin.owner != ARB_SYSTEM) {
+		printf("buttons: volume up's pin is not set up here (%s)\n", !allowed ? "buttons_vup_setup=0" :
+		    !pin.found ? "no channel" : "its channel is another system's to write");
+		return false;
+	}
+	for (unsigned i = 0; i < 3; i++) {
+		const char *problem = spmi_write_byte(&pin, regs[i], values[i]);
+
+		printf("buttons: volume up's pin: register %#x := %#x: %s\n", regs[i], values[i], problem ? problem : "done");
+		if (problem != NULL) {
+			return false;
+		}
+	}
+	delay_for_interval(5, NSEC_PER_MSEC);   /* (the pull-up settling) */
+	return true;
+}
+
+/*
+ * mona, boot-arg reboot_fastboot=1: the reboot reason in the PMK8350's SDAM (register 0x7148, bits [7:1];
+ * Linux's qcom,pon reboot-mode: 2 = "bootloader") set to fastboot, so that whatever resets the phone from
+ * here on -- rshell's reboot, a watchdog, a reset by the secure world -- it comes up in fastboot, reachable
+ * over USB, with the RAM as this run left it, instead of in Android or in an older HakiOS. The bootloader
+ * clears it when it acts on it.
+ */
+/*
+ * mona: the PMIC's record of why the phone last came up, read only -- registers 0x08..0x1f of both halves of
+ * the PMK8350's power-on block (PBS 0x0800, HLOS 0x1300: PON, warm reset, power-off and fault reasons,
+ * qpnp-power-on's layout) and the reboot reason byte. A reset that lands in fastboot is followed by a
+ * `fastboot boot`, which resets nothing: these then tell how the run before ended (a crash's dump set
+ * against an rshell reboot's).
+ */
+static void
+pon_row(struct peripheral *p, const char *name)
+{
+	uint8_t r[24];
+	const char *problem = NULL;
+
+	if (!p->found) {
+		printf("buttons: pon reasons: no channel for %s\n", name);
+		return;
+	}
+	for (unsigned i = 0; i < 3 && problem == NULL; i++) {
+		problem = spmi_read(p, (uint8_t)(0x08 + 8 * i), r + 8 * i, 8);
+	}
+	if (problem != NULL) {
+		printf("buttons: pon reasons: %s: %s\n", name, problem);
+		return;
+	}
+	printf("buttons: pon reasons: %s 0x08..0x1f: %02x %02x %02x %02x %02x %02x %02x %02x  %02x %02x %02x %02x %02x %02x %02x %02x  "
+	    "%02x %02x %02x %02x %02x %02x %02x %02x\n", name, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10],
+	    r[11], r[12], r[13], r[14], r[15], r[16], r[17], r[18], r[19], r[20], r[21], r[22], r[23]);
+}
+
+static void
+pon_reasons_show(void)
+{
+	uint8_t sdam_bytes[2] = { 0, 0 };
+
+	pon_row(&pon_pbs, "PBS 0x0800");
+	pon_row(&pon, "HLOS 0x1300");
+	if (sdam.found && spmi_read(&sdam, 0x48, &sdam_bytes[0], 1) == NULL && spmi_read(&sdam, 0xa0, &sdam_bytes[1], 1) == NULL) {
+		printf("buttons: pon reasons: SDAM 0x7148 (reboot reason) %#x, 0x71a0 (Motorola's extra reason) %#x\n",
+		    sdam_bytes[0], sdam_bytes[1]);
+	}
+}
+
+#define SDAM_REBOOT_REASON      0x48
+#define REBOOT_REASON_FASTBOOT  2
+
+static void
+sdam_reboot_to_fastboot(void)
+{
+	uint32_t wanted = 0;
+	uint8_t before = 0, after = 0, value;
+	const char *problem;
+
+	PE_parse_boot_argn("reboot_fastboot", &wanted, sizeof(wanted));
+	if (!wanted || !buttons_mona) {
+		return;
+	}
+	if (!sdam.found || sdam.owner != ARB_SYSTEM) {
+		printf("buttons: reboot_fastboot: %s\n", !sdam.found ? "no channel for the SDAM" : "the SDAM's channel is another system's");
+		return;
+	}
+	problem = spmi_read(&sdam, SDAM_REBOOT_REASON, &before, 1);
+	if (problem == NULL) {
+		value = (uint8_t)((before & 1) | REBOOT_REASON_FASTBOOT << 1);
+		problem = spmi_write_byte(&sdam, SDAM_REBOOT_REASON, value);
+	}
+	if (problem == NULL) {
+		problem = spmi_read(&sdam, SDAM_REBOOT_REASON, &after, 1);
+	}
+	printf("buttons: reboot_fastboot: SDAM 0x7148 %#x -> %#x: %s\n", before, after,
+	    problem ? problem : (after >> 1) == REBOOT_REASON_FASTBOOT ? "A RESET NOW COMES UP IN FASTBOOT" : "NOT TAKEN");
+}
+
 /* Step 4 for the pin: it is volume up only if it is an input with a pull-up, and switched on. */
 static void
 pin_input(void)
@@ -423,14 +645,22 @@ pin_input(void)
 	}
 	mode = c[0] & 3;
 	pull = c[GPIO_REG_PULL - GPIO_REG_MODE] & 7;
+	vup_diag[2] = mode | pull << 8 | (uint32_t)(c[GPIO_REG_ENABLE - GPIO_REG_MODE] >> 7) << 16 |
+	    (uint32_t)(status & GPIO_LEVEL) << 24;
 	printf("buttons: volume up's pin: mode %u (%s), supply %u, pull %u (%s), %s; registers 0x40.. = %02x %02x %02x %02x %02x %02x "
 	    "%02x %02x; level %s\n", mode, mode == 0 ? "input" : mode == 1 ? "output" : mode == 2 ? "input and output" : "analog",
 	    c[GPIO_REG_SUPPLY - GPIO_REG_MODE] & 7, pull, pull < 4 ? "up" : pull == 4 ? "down" : "none",
 	    (c[GPIO_REG_ENABLE - GPIO_REG_MODE] & 0x80) ? "enabled" : "DISABLED", c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
 	    (status & GPIO_LEVEL) ? "high (released)" : "LOW (held)");
 	if (mode != 0 || pull >= 4 || !(c[GPIO_REG_ENABLE - GPIO_REG_MODE] & 0x80)) {
-		printf("buttons: volume up's pin is not an enabled input with a pull-up. Making it one is a write to the PMIC, "
-		    "which this driver does not do: volume up is left alone\n");
+		static bool set_up;
+
+		if (buttons_mona && !set_up && pin_set_up()) {
+			set_up = true;
+			pin_input();            /* read again, and believe it only if it is right now */
+			return;
+		}
+		printf("buttons: volume up's pin is not an enabled input with a pull-up: volume up is left alone\n");
 		return;
 	}
 	volume_up.usable = true;
@@ -453,20 +683,33 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 	uint32_t steps = (uint32_t)(uintptr_t)parameter, version, channels;
 	bool pon_known, pin_known;
 
-	printf("buttons: step 1: map the PMIC arbiter (%#lx, %#lx, %#lx) and read its version\n", ARB_CORE_PHYS, ARB_CNFG_PHYS,
-	    ARB_OBSERVER_PHYS);
-	arb_core = ml_io_map(ARB_CORE_PHYS, ARB_CORE_SIZE);
-	arb_cnfg = ml_io_map(ARB_CNFG_PHYS, ARB_CNFG_SIZE);
-	arb_observer = ml_io_map(ARB_OBSERVER_PHYS, ARB_OBSERVER_SIZE);
+	buttons_mona = is_mona();
+	if (buttons_mona) {
+		arb_core_phys = 0x0c400000;
+		arb_core_size = 0x3000;
+		arb_cnfg_phys = 0x0c42d000;
+		arb_observer_phys = 0x0c440000;
+		arb_observer_size = 0x8000;
+		pin.name = "GPIO1 of the PM6450";
+		pin.id = 0x188;
+	}
+	printf("buttons: step 1: map the PMIC arbiter (%#llx, %#llx, %#llx) and read its version\n", arb_core_phys, arb_cnfg_phys,
+	    arb_observer_phys);
+	arb_core = ml_io_map(arb_core_phys, arb_core_size);
+	arb_cnfg = ml_io_map(arb_cnfg_phys, ARB_CNFG_SIZE);
+	arb_observer = ml_io_map(arb_observer_phys, arb_observer_size);
 	version = rd(arb_core + ARB_VERSION);
 	channels = rd(arb_core + ARB_FEATURES) & 0x7ff;
 	printf("buttons: PMIC arbiter version %#x, %u channels\n", version, channels);
-	if (version < ARB_VERSION_5 || version >= ARB_VERSION_7) {
-		printf("buttons: this driver knows version 5 of the arbiter only: no buttons\n");
+	if (buttons_mona ? version < ARB_VERSION_7 : (version < ARB_VERSION_5 || version >= ARB_VERSION_7)) {
+		printf("buttons: this driver knows version %u of the arbiter here only: no buttons\n", buttons_mona ? 7 : 5);
 		goto out;
 	}
-	if (channels == 0 || channels > ARB_MAX_CHANNELS) {
-		channels = ARB_MAX_CHANNELS;
+	if (channels == 0 || channels > (buttons_mona ? 1024u : ARB_MAX_CHANNELS)) {
+		channels = buttons_mona ? 1024u : ARB_MAX_CHANNELS;
+	}
+	if (buttons_mona && 0x2000 + 4 * channels > arb_core_size) {
+		channels = (uint32_t)(arb_core_size - 0x2000) / 4;
 	}
 	if (steps < 2) {
 		goto out;
@@ -475,6 +718,12 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 	printf("buttons: step 2: look through the arbiter's table for the channels of the two peripherals\n");
 	find_channel(&pon, channels);
 	find_channel(&pin, channels);
+	if (buttons_mona) {
+		find_channel(&sdam, channels);
+		find_channel(&pon_pbs, channels);
+		pon_reasons_show();
+		sdam_reboot_to_fastboot();
+	}
 	if (steps < 3) {
 		goto out;
 	}
@@ -492,6 +741,9 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 	}
 	if (pin_known) {
 		pin_input();
+	}
+	if (buttons_show) {
+		buttons_show_counts();
 	}
 	if (!power.usable && !volume_up.usable) {
 		printf("buttons: nothing that can be read: no buttons\n");
@@ -550,6 +802,7 @@ hakios_buttons_init(void)
 		return;
 	}
 	PE_parse_boot_argn("buttons_steps", &steps, sizeof(steps));
+	PE_parse_boot_argn("buttons_show", &buttons_show, sizeof(buttons_show));
 	if (steps == 0) {
 		return;
 	}

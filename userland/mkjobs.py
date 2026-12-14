@@ -273,6 +273,17 @@ for label in labels:
     job.pop('_LimitLoadToDeviceTree', None)
     if 'all' in oslog or label in oslog:
         job.setdefault('EnvironmentVariables', {})['OS_ACTIVITY_DT_MODE'] = 'YES'
+        # OSLOG_FILE=1: into /var/tmp/LABEL.log instead, which rshell can read; the console is seen by no one
+        if os.environ.get('OSLOG_FILE') and label in oslog:
+            job['StandardErrorPath'] = f'/var/tmp/{label}.log'
+            job['StandardOutPath'] = f'/var/tmp/{label}.log'
+    # bluetoothd looks for its address in BT_DEVICE_ADDRESS, a device-tree "bluetooth" node or the boot-args, and
+    # with none of them says "No bluetooth on this device" and exits: this phone's (BT_ADDR overrides)
+    if label == 'com.apple.bluetoothd' and os.environ.get('BT_ADDR'):
+        job.setdefault('EnvironmentVariables', {})['BT_DEVICE_ADDRESS'] = os.environ['BT_ADDR']
+    # its transport ("HCI Transport is set to H4/H4DS/H4BC/H5/USB/APPLEBT/PCIE"): a number; BT_TRANSPORT picks it
+    if label == 'com.apple.bluetoothd' and os.environ.get('BT_TRANSPORT'):
+        job.setdefault('EnvironmentVariables', {})['BT_HCI_TRANSPORT'] = os.environ['BT_TRANSPORT']
     with open(f'{dest}/{label}.plist', 'wb') as f:
         plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
     program = job.get('Program') or job['ProgramArguments'][0]
@@ -300,6 +311,10 @@ if rest:
         job['StandardErrorPath'] = '/dev/console'
         if label in oslog:
             job.setdefault('EnvironmentVariables', {})['OS_ACTIVITY_DT_MODE'] = 'YES'
+            # OSLOG_FILE=1 as for the jobs named above: /var/tmp/LABEL.log, which rshell can read
+            if os.environ.get('OSLOG_FILE'):
+                job['StandardErrorPath'] = f'/var/tmp/{label}.log'
+                job['StandardOutPath'] = f'/var/tmp/{label}.log'
         with open(f'{dest}/{name}', 'wb') as f:
             plistlib.dump(job, f, fmt=plistlib.FMT_BINARY)
         count += 1

@@ -1439,6 +1439,36 @@ main(int argc, char **argv, char **envp)
 			flash_root(dev);
 		}
 	}
+	/*
+	 * A RAM boot: the system image's plug-in directory holds our audio device alone. When this image
+	 * carries Apple's Bluetooth audio plug-in as well (AirPods; userland/build.sh), its /hal -- both of
+	 * them -- is shown there instead. bt_audio=0 leaves the system image's directory as it is.
+	 */
+	if (!flash_root_mode) {
+		const char *bt_audio = boot_arg("bt_audio");
+		struct stat st;
+
+		if ((bt_audio == NULL || strcmp(bt_audio, "0") != 0) &&
+		    stat(in_image("/lib/BTAudioHALPlugin.driver/BTAudioHALPlugin"), &st) == 0) {
+			check(bind_dir(in_image("/hal"), "/System/Library/Audio/Plug-Ins/HAL"),
+			    "the audio plug-ins: our device and Apple's Bluetooth audio");
+		}
+		/*
+		 * The spatial mixer's impulse responses (Tunings/IRs, userland/build.sh): this image's sysaudio
+		 * over /System/Library/Audio as a union, so that what the system image has there (UISounds,
+		 * Plug-Ins with our device bound over its HAL) is still found beneath.
+		 */
+		if ((bt_audio == NULL || strcmp(bt_audio, "0") != 0) &&
+		    stat(in_image("/sysaudio/Tunings/IRs/HRIR_default.ir"), &st) == 0) {
+			int ok = mount("bindfs", "/System/Library/Audio", MNT_RDONLY | MNT_UNION,
+			    (void *)in_image("/sysaudio")) == 0;
+
+			if (!ok) {
+				printf("  bindfs %s on /System/Library/Audio, union: %s\n", in_image("/sysaudio"), strerror(errno));
+			}
+			check(ok, "the spatial mixer's impulse responses under /System/Library/Audio/Tunings");
+		}
+	}
 
 	show_system();
 	mount_writable();

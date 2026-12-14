@@ -12,11 +12,14 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #include <sys/hakios.input.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern void hakios_spmi_lock(void);
+extern void hakios_spmi_unlock(void);
 
 #define LOADER_BATTERY_MAGIC            0x2154544142574452ULL
 #define LOADER_BATTERY_VERSION          1
@@ -172,6 +175,228 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 }
 
+static bool
+is_mona_platform(void)
+{
+	DTEntry entry = NULL;
+	const void *prop = NULL;
+	unsigned int size = 0;
+
+	if (SecureDTLookupEntry(NULL, "/arm-io", &entry) != kSuccess || entry == NULL) {
+		return false;
+	}
+	if (SecureDTGetProperty(entry, "device_type", &prop, &size) != kSuccess || prop == NULL || size < 5) {
+		return false;
+	}
+	return strncmp((const char *)prop, "mona", 4) == 0 && ((const char *)prop)[4] == '\0';
+}
+
+/* ---- Mona (SM6475 / parrot): SPMI v7 PMK8350 ADC7 direct battery monitor ------------------------- */
+
+#define MONA_SPMI_CORE_PHYS     0x0c400000UL
+#define MONA_SPMI_CNFG_PHYS     0x0c42d000UL
+#define MONA_SPMI_OBSRVR_PHYS   0x0c440000UL
+#define MONA_SPMI_CHNLS_PHYS    0x0c500000UL
+#define MONA_VADC_PPID          0x031u          /* pmk8350@0/vadc@3100 */
+#define MONA_ADC7_FULL_SCALE    0x70e4LL
+#define MONA_ADC7_VREF_MV       1875LL
+
+static vm_offset_t mona_vadc_obs;
+static vm_offset_t mona_vadc_rw;
+
+static bool
+mona_spmi_xfer(vm_offset_t base, uint32_t opc, uint8_t reg, uint8_t *bytes, uint32_t count)
+{
+	uint32_t status = 0;
+
+	hakios_spmi_lock();
+	if (opc == 0 && count > 0) {
+		uint32_t w = 0;
+		for (uint32_t i = 0; i < count && i < 4; i++) {
+			w |= (uint32_t)bytes[i] << (8 * i);
+		}
+		*(volatile uint32_t *)(base + 0x10) = w;
+	}
+	*(volatile uint32_t *)(base + 0x00) = (opc << 27) | ((uint32_t)reg << 4) | (count - 1);
+	for (int t = 0; t < 2000; t++) {
+		status = *(volatile uint32_t *)(base + 0x08);
+		if (status & 1u) {
+			break;
+		}
+		delay_for_interval(1, NSEC_PER_USEC);
+	}
+	if ((status & 0x0f) == 1u && opc == 1 && count > 0) {
+		uint32_t r = *(volatile uint32_t *)(base + 0x18);
+		for (uint32_t i = 0; i < count && i < 4; i++) {
+			bytes[i] = (uint8_t)(r >> (8 * i));
+		}
+	}
+	hakios_spmi_unlock();
+	return (status & 0x0f) == 1u;
+}
+
+static bool
+mona_adc7_read_mv(uint8_t sid, uint8_t ch, uint32_t prescale_den, uint32_t prescale_num, int32_t *out_mv)
+{
+	uint8_t buf[4] = { 0 };
+	uint8_t val = 0, st = 0, data[2] = { 0 };
+
+	if (mona_vadc_obs == 0 || mona_vadc_rw == 0) {
+		return false;
+	}
+	if (!mona_spmi_xfer(mona_vadc_obs, 1, 0x40, &val, 1)) {
+		return false;
+	}
+	val = (uint8_t)((val & ~0x0f) | (sid & 0x0f));
+	if (!mona_spmi_xfer(mona_vadc_rw, 0, 0x40, &val, 1)) {
+		return false;
+	}
+	if (!mona_spmi_xfer(mona_vadc_obs, 1, 0x42, buf, 4)) {
+		return false;
+	}
+	buf[0] &= ~0x70; /* cal_val=0, cal_method=0 */
+	buf[1] &= ~0x07; /* 1 sample */
+	buf[2] = ch;
+	buf[3] &= ~0x0f; /* 0 settle delay */
+	if (!mona_spmi_xfer(mona_vadc_rw, 0, 0x42, buf, 4)) {
+		return false;
+	}
+	val = 0x80;
+	if (!mona_spmi_xfer(mona_vadc_rw, 0, 0x46, &val, 1)) {
+		return false;
+	}
+	if (!mona_spmi_xfer(mona_vadc_rw, 0, 0x47, &val, 1)) {
+		return false;
+	}
+	for (int t = 0; t < 100; t++) {
+		delay_for_interval(1, NSEC_PER_MSEC);
+		if (!mona_spmi_xfer(mona_vadc_obs, 1, 0x08, &st, 1)) {
+			return false;
+		}
+		if (st & 0x80) {
+			return false;
+		}
+		if (st & 0x01) {
+			break;
+		}
+	}
+	if (!(st & 0x01) || !mona_spmi_xfer(mona_vadc_obs, 1, 0x50, data, 2)) {
+		return false;
+	}
+	uint16_t code = (uint16_t)data[0] | ((uint16_t)data[1] << 8);
+	if (code >= 0x8000u) {
+		*out_mv = 0;
+		return true;
+	}
+	*out_mv = (int32_t)(((int64_t)code * MONA_ADC7_VREF_MV * (int64_t)prescale_den) /
+	    (MONA_ADC7_FULL_SCALE * (int64_t)prescale_num));
+	return true;
+}
+
+static int32_t
+ocv_to_percent_hundredths(int32_t mv)
+{
+	static const struct { int32_t mv; int32_t pct; } tbl[] = {
+		{ 3400,     0 }, { 3600,   500 }, { 3680,  1500 }, { 3740,  2500 },
+		{ 3790,  4000 }, { 3850,  5500 }, { 3950,  7200 }, { 4080,  8600 },
+		{ 4200,  9600 }, { 4320, 10000 },
+	};
+	if (mv <= tbl[0].mv) return 0;
+	for (unsigned i = 1; i < sizeof(tbl) / sizeof(tbl[0]); i++) {
+		if (mv <= tbl[i].mv) {
+			int32_t dm = tbl[i].mv - tbl[i - 1].mv;
+			int32_t dp = tbl[i].pct - tbl[i - 1].pct;
+			return tbl[i - 1].pct + ((mv - tbl[i - 1].mv) * dp) / dm;
+		}
+	}
+	return 10000;
+}
+
+static void
+mona_battery_poll(void)
+{
+	int32_t vbat_mv = 0, usb_mv = 0;
+
+	if (!mona_adc7_read_mv(3, 0x8f, 3, 1, &vbat_mv) || vbat_mv < 2500 || vbat_mv > 5000) {
+		battery_failures++;
+		return;
+	}
+	if (!mona_adc7_read_mv(3, 0x11, 16, 1, &usb_mv)) {
+		usb_mv = 0;
+	}
+	int32_t pct = ocv_to_percent_hundredths(vbat_mv);
+	bool ext = (usb_mv >= 4000);
+	struct hakios_battery_state b = {
+		.size = sizeof(b),
+		.percent_hundredths = pct,
+		.voltage_uv = vbat_mv * 1000,
+		.current_ua = 0,
+		.temperature_hundredths = 2500,
+		.present = 1,
+		.external = ext ? 1 : 0,
+		.status = ext ? (pct >= 10000 ? 4 : 1) : 2,
+		.charge_uah = (5000000LL * pct) / 10000,
+		.full_uah = 5000000,
+		.design_uah = 5000000,
+		.usb_type = ext ? 1 : 0,
+		.usb_voltage_uv = usb_mv * 1000,
+	};
+	hakios_battery_report(&b);
+}
+
+static void
+mona_battery_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	for (unsigned tick = 0;; tick++) {
+		mona_battery_poll();
+		if (tick % 12 == 0) {
+			printf("battery(mona): SOC=%d%%, V=%d mV, charger=%d (%llu reads, %llu failed)\n",
+			    battery_soc_percent, battery_voltage_mv, battery_charger_present,
+			    battery_updates, battery_failures);
+		}
+		delay_for_interval(5000, NSEC_PER_MSEC);
+	}
+}
+
+static void
+mona_battery_init(void)
+{
+	vm_offset_t core = ml_io_map(MONA_SPMI_CORE_PHYS, 0x3000UL);
+	vm_offset_t cnfg = ml_io_map(MONA_SPMI_CNFG_PHYS, 0x4000UL);
+	vm_offset_t obs = ml_io_map(MONA_SPMI_OBSRVR_PHYS, 0x10000UL);
+	uint32_t nch = *(volatile uint32_t *)(core + 0x004) & 0x7ff;
+	int apid = -1;
+	thread_t thread;
+
+	if (nch > 1024) {
+		nch = 1024;
+	}
+	for (uint32_t i = 0; i < nch; i++) {
+		uint32_t map = *(volatile uint32_t *)(core + 0x2000 + 4 * i);
+		if (((map >> 8) & 0xfff) == MONA_VADC_PPID) {
+			uint32_t owner = *(volatile uint32_t *)(cnfg + 4 * i) & 7;
+			if (apid < 0 || owner == 0) {
+				apid = (int)i;
+			}
+			if (owner == 0) {
+				break;
+			}
+		}
+	}
+	if (apid < 0) {
+		printf("battery(mona): PMK8350 VADC (0x%03x) not found in SPMI table\n", MONA_VADC_PPID);
+		return;
+	}
+	mona_vadc_obs = obs + (vm_offset_t)apid * 0x20UL;
+	mona_vadc_rw = ml_io_map(MONA_SPMI_CHNLS_PHYS + (vm_offset_t)apid * 0x1000UL, 0x1000UL);
+	printf("battery(mona): PMK8350 VADC apid=%d owner=%u\n", apid,
+	    *(volatile uint32_t *)(cnfg + 4 * (uint32_t)apid) & 7);
+	mona_battery_poll();
+	if (kernel_thread_start(mona_battery_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
+}
+
 void
 hakios_battery_init(void)
 {
@@ -180,6 +405,13 @@ hakios_battery_init(void)
 	vm_offset_t page;
 	thread_t thread;
 
+	if (is_mona_platform()) {
+		if ((PE_parse_boot_argn("mona_battery", &enabled, sizeof(enabled)) && enabled) ||
+		    (PE_parse_boot_argn("battery", &enabled, sizeof(enabled)) && enabled)) {
+			mona_battery_init();
+		}
+		return;
+	}
 	if (!PE_parse_boot_argn("battery", &enabled, sizeof(enabled)) || !enabled) return;
 	if (!PE_parse_boot_argn("battery_shared_pa", &shared_pa, sizeof(shared_pa)) || shared_pa == 0) {
 		printf("battery: xnuloader did not provide battery_shared_pa\n");

@@ -1,20 +1,19 @@
 /*
- * The touch screen of the POCO X5 Pro (redwood): either a Goodix GT9916 ("Berlin-D") or a
- * FocalTech FT3680 on the SPI bus of the SoC's serial engine 13, as a source of touches for
- * /dev/hakios-touch (sys/hakios.input.h). Only with boot-arg touchscreen=1: every address
- * below belongs to this phone.
+ * The touch screen of the POCO X5 Pro (redwood) or Moto G Stylus 2025 (mona): either a Goodix
+ * GT9916 / GT9916P ("Berlin-D") or a FocalTech FT3680 on the SPI bus of the SoC's serial engine,
+ * as a source of touches for /dev/hakios-touch (sys/hakios.input.h). Only with boot-arg
+ * touchscreen=1; board addresses/pins are chosen at runtime from /arm-io's device_type.
  *
  * There is no clock, pin, regulator or SPI framework in this kernel, so the driver does all of
  * it itself, in the order the vendor's Linux drivers do:
- *   power    the chip's I/O supply is LDO2 of the PM8350C, switched through RPMh (one request
- *            written into the "always on" processor's command slots); the analog supply is
- *            behind a GPIO
- *   clocks   the serial engine's three clocks, by vote in the global clock controller
- *   pins     four GPIOs to the serial engine, plus reset, interrupt and the analog supply switch
+ *   power    the chip's supplies: RPMh VRM regulator + GPIO (redwood: ldoc2 IOVDD + GPIO107 AVDD;
+ *            mona: GPIO126 IOVDD + ldob28 AVDD)
+ *   clocks   the serial engine's clocks, by vote in the global clock controller
+ *   pins     four GPIOs to the serial engine, plus reset, interrupt and the supply switch
  *   SPI      the serial engine ("GENI") in FIFO mode, polled; or, if the engine cannot be used,
  *            the same four pins driven by hand
- *   panel    GPIO96=1 and GPIO68=0 identify the FocalTech variant; everything else is Goodix,
- *            the same discriminator the vendor sm8350-kernel-OKX uses
+ *   panel    on redwood, GPIO96=1 and GPIO68=0 identify the FocalTech variant and everything else
+ *            is Goodix; on mona, Goodix GT9916P is used directly
  *   chip     Goodix: find where it keeps the touch report, then read it when the IRQ line signals;
  *            FocalTech: read the report at register 0x01 with FTS 5.x SPI framing (cmd 0xC1 for
  *            read, 0xC0 for write, two-byte CRC-16/Kermit)
@@ -24,15 +23,17 @@
  * report read), for measuring how long a touch takes to show (tools/latency.py).
  *
  * Register layouts: Linux drivers/spi/spi-geni-qcom.c, drivers/soc/qcom/{qcom-geni-se,rpmh-rsc,
- * cmd-db}.c, drivers/clk/qcom/gcc-sc7280.c, drivers/pinctrl/qcom/pinctrl-sc7280.c,
- * drivers/input/touchscreen/{goodix_berlin_*,focaltech_touch/focaltech_core}.c, and the phone's
+ * cmd-db}.c, drivers/clk/qcom/gcc-{sc7280,parrot}.c, drivers/pinctrl/qcom/pinctrl-{sc7280,parrot}.c,
+ * drivers/input/touchscreen/{goodix_berlin_*,focaltech_touch/focaltech_core}.c, and each phone's
  * own device tree.
  */
 #include <kern/clock.h>
+#include <kern/locks.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #include <sys/hakios.input.h>
 #include <sys/systm.h>
 
@@ -43,6 +44,106 @@ extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
 
 static vm_offset_t tlmm, gcc, se, rsc, cmd_db;
+
+struct touch_hw {
+	const char *name;
+	vm_offset_t tlmm_phys, tlmm_size;
+	unsigned pin_miso, pin_mosi, pin_clk, pin_cs, pin_spi_func;
+	unsigned pin_int, pin_reset, pin_power_gpio;
+	vm_offset_t cmd_db_phys, cmd_db_size;
+	vm_offset_t rsc_phys, rsc_size;
+	uint32_t tcs_offset;
+	const char *rpmh_name;
+	uint32_t rpmh_mv;
+	bool avdd_on_rpmh;
+	vm_offset_t gcc_phys, gcc_size;
+	uint32_t gcc_vote;
+	uint32_t vote_core_2x, vote_core, vote_m_ahb, vote_s_ahb, vote_se;
+	uint32_t cbcr_m_ahb, cbcr_s_ahb, cbcr_se, rcg_cmd;
+	vm_offset_t se_phys, se_size;
+	uint32_t default_max_x, default_max_y;
+	bool use_strap_detect;
+};
+
+static const struct touch_hw touch_redwood = {
+	.name = "redwood",
+	.tlmm_phys = 0x0f100000UL,
+	.tlmm_size = 0x100000UL,
+	.pin_miso = 52,
+	.pin_mosi = 53,
+	.pin_clk = 54,
+	.pin_cs = 55,
+	.pin_spi_func = 1,
+	.pin_int = 81,
+	.pin_reset = 105,
+	.pin_power_gpio = 107,
+	.cmd_db_phys = 0x80860000UL,
+	.cmd_db_size = 0x20000UL,
+	.rsc_phys = 0x18220000UL,
+	.rsc_size = 0x10000UL,
+	.tcs_offset = 0xd00,
+	.rpmh_name = "ldoc2",
+	.rpmh_mv = 1800,
+	.avdd_on_rpmh = false,
+	.gcc_phys = 0x00100000UL,
+	.gcc_size = 0x60000UL,
+	.gcc_vote = 0x52008,
+	.vote_core_2x = 1u << 18,
+	.vote_core = 1u << 19,
+	.vote_m_ahb = 1u << 20,
+	.vote_s_ahb = 1u << 21,
+	.vote_se = 1u << 27,
+	.cbcr_m_ahb = 0x18004,
+	.cbcr_s_ahb = 0x18008,
+	.cbcr_se = 0x185fc,
+	.rcg_cmd = 0x18600,
+	.se_phys = 0x00a94000UL,
+	.se_size = 0x4000UL,
+	.default_max_x = 10800,
+	.default_max_y = 24000,
+	.use_strap_detect = true,
+};
+
+static const struct touch_hw touch_mona = {
+	.name = "mona",
+	.tlmm_phys = 0x0f100000UL,
+	.tlmm_size = 0x100000UL,
+	.pin_miso = 10,
+	.pin_mosi = 11,
+	.pin_clk = 12,
+	.pin_cs = 13,
+	.pin_spi_func = 1,
+	.pin_int = 65,
+	.pin_reset = 131,
+	.pin_power_gpio = 126,
+	.cmd_db_phys = 0x80860000UL,
+	.cmd_db_size = 0x20000UL,
+	.rsc_phys = 0x17a20000UL,
+	.rsc_size = 0x10000UL,
+	.tcs_offset = 0xd00,
+	.rpmh_name = "ldob28",
+	.rpmh_mv = 3000,
+	.avdd_on_rpmh = true,
+	.gcc_phys = 0x00100000UL,
+	.gcc_size = 0x80000UL,
+	.gcc_vote = 0x62008,
+	.vote_core_2x = 1u << 18,
+	.vote_core = 1u << 19,
+	.vote_m_ahb = 1u << 20,
+	.vote_s_ahb = 1u << 21,
+	.vote_se = 1u << 25,
+	.cbcr_m_ahb = 0x28004,
+	.cbcr_s_ahb = 0x28008,
+	.cbcr_se = 0x283a8,
+	.rcg_cmd = 0x283b0,
+	.se_phys = 0x00a8c000UL,
+	.se_size = 0x4000UL,
+	.default_max_x = 19520,
+	.default_max_y = 43392,
+	.use_strap_detect = false,
+};
+
+static const struct touch_hw *hw = &touch_redwood;
 
 static inline uint32_t
 rd(vm_offset_t address)
@@ -68,30 +169,194 @@ sleep_ms(uint32_t ms)
 	delay_for_interval(ms, NSEC_PER_MSEC);
 }
 
+/* ---- boot framebuffer HUD (opt-in boot-arg touch_hud=1) ---------------------------------------- */
+
+struct vc_info {
+	unsigned int    v_height;
+	unsigned int    v_width;
+	unsigned int    v_depth;
+	unsigned int    v_rowbytes;
+	unsigned long   v_baseaddr;
+	unsigned int    v_type;
+	char            v_name[32];
+	uint64_t        v_physaddr;
+	unsigned int    v_rows;
+	unsigned int    v_columns;
+	unsigned int    v_rowscanbytes;
+	unsigned int    v_scale;
+	unsigned int    v_rotate;
+	unsigned int    v_reserved[3];
+};
+extern struct vc_info vinfo;
+
+#define HUD_MAX_LINES 36
+#define HUD_MAX_COLS  40
+
+static uint32_t hud_on;
+static char hud_buf[HUD_MAX_LINES][HUD_MAX_COLS];
+static unsigned hud_count;
+
+static const uint8_t *
+hud_glyph(char ch)
+{
+	struct g { char c; uint8_t r[7]; };
+	static const struct g tab[] = {
+		{' ', {0x00,0x00,0x00,0x00,0x00,0x00,0x00}},
+		{'0', {0x0e,0x11,0x13,0x15,0x19,0x11,0x0e}}, {'1', {0x04,0x0c,0x04,0x04,0x04,0x04,0x0e}},
+		{'2', {0x0e,0x11,0x01,0x02,0x04,0x08,0x1f}}, {'3', {0x1f,0x02,0x04,0x02,0x01,0x11,0x0e}},
+		{'4', {0x02,0x06,0x0a,0x12,0x1f,0x02,0x02}}, {'5', {0x1f,0x10,0x1e,0x01,0x01,0x11,0x0e}},
+		{'6', {0x06,0x08,0x10,0x1e,0x11,0x11,0x0e}}, {'7', {0x1f,0x01,0x02,0x04,0x08,0x08,0x08}},
+		{'8', {0x0e,0x11,0x11,0x0e,0x11,0x11,0x0e}}, {'9', {0x0e,0x11,0x11,0x0f,0x01,0x02,0x0c}},
+		{'A', {0x0e,0x11,0x11,0x1f,0x11,0x11,0x11}}, {'B', {0x1e,0x11,0x11,0x1e,0x11,0x11,0x1e}},
+		{'C', {0x0e,0x11,0x10,0x10,0x10,0x11,0x0e}}, {'D', {0x1c,0x12,0x11,0x11,0x11,0x12,0x1c}},
+		{'E', {0x1f,0x10,0x10,0x1e,0x10,0x10,0x1f}}, {'F', {0x1f,0x10,0x10,0x1e,0x10,0x10,0x10}},
+		{'G', {0x0e,0x11,0x10,0x17,0x11,0x11,0x0f}}, {'H', {0x11,0x11,0x11,0x1f,0x11,0x11,0x11}},
+		{'I', {0x0e,0x04,0x04,0x04,0x04,0x04,0x0e}}, {'J', {0x07,0x02,0x02,0x02,0x02,0x12,0x0c}},
+		{'K', {0x11,0x12,0x14,0x18,0x14,0x12,0x11}}, {'L', {0x10,0x10,0x10,0x10,0x10,0x10,0x1f}},
+		{'M', {0x11,0x1b,0x15,0x15,0x11,0x11,0x11}}, {'N', {0x11,0x11,0x19,0x15,0x13,0x11,0x11}},
+		{'O', {0x0e,0x11,0x11,0x11,0x11,0x11,0x0e}}, {'P', {0x1e,0x11,0x11,0x1e,0x10,0x10,0x10}},
+		{'Q', {0x0e,0x11,0x11,0x11,0x15,0x12,0x0d}}, {'R', {0x1e,0x11,0x11,0x1e,0x14,0x12,0x11}},
+		{'S', {0x0f,0x10,0x10,0x0e,0x01,0x01,0x1e}}, {'T', {0x1f,0x04,0x04,0x04,0x04,0x04,0x04}},
+		{'U', {0x11,0x11,0x11,0x11,0x11,0x11,0x0e}}, {'V', {0x11,0x11,0x11,0x11,0x11,0x0a,0x04}},
+		{'W', {0x11,0x11,0x11,0x15,0x15,0x1b,0x11}}, {'X', {0x11,0x11,0x0a,0x04,0x0a,0x11,0x11}},
+		{'Y', {0x11,0x11,0x0a,0x04,0x04,0x04,0x04}}, {'Z', {0x1f,0x01,0x02,0x04,0x08,0x10,0x1f}},
+		{':', {0x00,0x04,0x04,0x00,0x04,0x04,0x00}}, {'.', {0x00,0x00,0x00,0x00,0x00,0x04,0x04}},
+		{'-', {0x00,0x00,0x00,0x1f,0x00,0x00,0x00}}, {'/', {0x01,0x02,0x02,0x04,0x08,0x08,0x10}},
+		{'=', {0x00,0x00,0x1f,0x00,0x1f,0x00,0x00}}, {',', {0x00,0x00,0x00,0x00,0x00,0x04,0x08}},
+		{'_', {0x00,0x00,0x00,0x00,0x00,0x00,0x1f}}, {'(', {0x02,0x04,0x08,0x08,0x08,0x04,0x02}},
+		{')', {0x08,0x04,0x02,0x02,0x02,0x04,0x08}}, {'!', {0x04,0x04,0x04,0x04,0x04,0x00,0x04}},
+		{'?', {0x0e,0x11,0x01,0x02,0x04,0x00,0x04}},
+	};
+
+	if (ch >= 'a' && ch <= 'z') {
+		ch = (char)(ch - 'a' + 'A');
+	}
+	for (unsigned i = 0; i < sizeof(tab) / sizeof(tab[0]); i++) {
+		if (tab[i].c == ch) {
+			return tab[i].r;
+		}
+	}
+	return tab[0].r;
+}
+
+static void
+hud_draw(void)
+{
+	const unsigned scale = 5, line_h = 46, x0 = 40, y0 = 160;
+	unsigned lines = hud_count < HUD_MAX_LINES ? hud_count + 1 : HUD_MAX_LINES;
+	uint32_t box_x0 = 20, box_y0 = 140;
+	uint32_t box_x1, box_y1, stride;
+	volatile uint32_t *fb;
+
+	if (!hud_on || vinfo.v_baseaddr == 0 || vinfo.v_depth != 32 ||
+	    vinfo.v_width < 600 || vinfo.v_height < 800) {
+		return;
+	}
+	fb = (volatile uint32_t *)vinfo.v_baseaddr;
+	stride = vinfo.v_rowbytes / 4;
+	box_x1 = vinfo.v_width - 20;
+	box_y1 = box_y0 + 40 + lines * line_h;
+	if (box_y1 > vinfo.v_height - 20) {
+		box_y1 = vinfo.v_height - 20;
+	}
+	for (uint32_t y = box_y0; y < box_y1; y++) {
+		volatile uint32_t *row = fb + (size_t)y * stride;
+		for (uint32_t x = box_x0; x < box_x1; x++) {
+			row[x] = 0xFF0A1020u;
+		}
+	}
+	for (unsigned li = 0; li < lines; li++) {
+		const char *s = hud_buf[li];
+		uint32_t color = 0xFFFFFFFFu;
+		uint32_t ly = y0 + li * line_h;
+
+		if (!s[0]) {
+			continue;
+		}
+		if (strncmp(s, "READY", 5) == 0 || strncmp(s, "CHIP ", 5) == 0 || strncmp(s, "IC ", 3) == 0) {
+			color = 0xFF40FF60u;
+		} else if (strncmp(s, "NO_", 3) == 0 || strnstr(s, "FAIL", HUD_MAX_COLS) != NULL ||
+		    strnstr(s, "ERR", HUD_MAX_COLS) != NULL) {
+			color = 0xFFFF5050u;
+		}
+		for (unsigned ci = 0; s[ci] && x0 + (ci + 1) * 6 * scale <= box_x1; ci++) {
+			const uint8_t *g = hud_glyph(s[ci]);
+			uint32_t cx = x0 + ci * 6 * scale;
+
+			for (unsigned r = 0; r < 7; r++) {
+				for (unsigned c = 0; c < 5; c++) {
+					if (!(g[r] & (0x10u >> c))) {
+						continue;
+					}
+					for (unsigned dy = 0; dy < scale; dy++) {
+						uint32_t py = ly + r * scale + dy;
+						if (py >= box_y1) {
+							continue;
+						}
+						volatile uint32_t *row = fb + (size_t)py * stride + cx + c * scale;
+						for (unsigned dx = 0; dx < scale; dx++) {
+							row[dx] = color;
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+static void hud_log(const char *fmt, ...) __printflike(1, 2);
+static void
+hud_log(const char *fmt, ...)
+{
+	va_list ap;
+
+	if (!hud_on) {
+		return;
+	}
+	if (hud_count < HUD_MAX_LINES - 1) {
+		va_start(ap, fmt);
+		vsnprintf(hud_buf[hud_count], HUD_MAX_COLS, fmt, ap);
+		va_end(ap);
+		hud_count++;
+		hud_draw();
+	}
+}
+
+static void hud_set_live(const char *fmt, ...) __printflike(1, 2);
+static void
+hud_set_live(const char *fmt, ...)
+{
+	va_list ap;
+	unsigned slot = hud_count < HUD_MAX_LINES - 1 ? hud_count : HUD_MAX_LINES - 1;
+
+	if (!hud_on) {
+		return;
+	}
+	va_start(ap, fmt);
+	vsnprintf(hud_buf[slot], HUD_MAX_COLS, fmt, ap);
+	va_end(ap);
+	hud_draw();
+}
+
 /* ---- pins (TLMM) ------------------------------------------------------------------------------- */
 
-#define TLMM_PHYS               0x0f100000UL
-#define TLMM_SIZE               0x100000UL
 #define GPIO_CFG(n)             (tlmm + 0x1000UL * (n))         /* [1:0] pull, [5:2] function, [8:6] drive, [9] output */
 #define GPIO_IO(n)              (tlmm + 0x1000UL * (n) + 4)     /* bit 0 in, bit 1 out */
 #define PULL_NONE               0
 #define PULL_UP                 3
 
-#define PIN_MISO                52
-#define PIN_MOSI                53
-#define PIN_CLK                 54
-#define PIN_CS                  55
-#define PIN_INT                 81      /* low = the chip has a report */
-#define PIN_RESET               105     /* low = in reset */
-#define PIN_AVDD                107     /* high = analog supply on */
 #define PIN_FOCALTECH_ID        68      /* FocalTech if this reads 0 ... */
 #define PIN_GOODIX_ID           96      /* ... and this reads 1 (sm8350-kernel-OKX convention) */
-#define PIN_FUNCTION_SPI        1       /* "qup15" */
 
 static void
 gpio_configure(unsigned pin, unsigned function, unsigned pull, unsigned ma, bool output)
 {
-	wr(GPIO_CFG(pin), pull | function << 2 | (ma / 2 - 1) << 6 | (output ? 1u << 9 : 0));
+	uint32_t cfg = pull | function << 2 | (ma / 2 - 1) << 6 | (output ? 1u << 9 : 0);
+
+	if (hw == &touch_mona && (rd(GPIO_CFG(pin)) & (1u << 11))) {
+		cfg |= 1u << 12;        /* egpio_present: keep egpio_enable set so APPS TLMM drives the pin */
+	}
+	wr(GPIO_CFG(pin), cfg);
 }
 
 static void
@@ -111,27 +376,15 @@ gpio_output(unsigned pin, bool high, unsigned pull, unsigned ma)
 {
 	gpio_set(pin, high);            /* the level first, so that the pin never drives the wrong one */
 	gpio_configure(pin, 0, pull, ma, true);
+	gpio_set(pin, high);            /* re-apply after clearing egpio_enable on pins that boot in egpio mode */
 }
 
-/* ---- the I/O supply (RPMh) ----------------------------------------------------------------------- */
+/* ---- the I/O or analog supply (RPMh) ------------------------------------------------------------- */
 
-#define CMD_DB_PHYS             0x80860000UL
-#define CMD_DB_SIZE             0x20000UL
-#define RSC_PHYS                0x18220000UL    /* the application processor's "DRV 2" */
-#define RSC_SIZE                0x10000UL
-#define TCS(reg)                (rsc + 0xd00 + (reg))           /* command slot set 0, an "active" one */
+#define TCS(reg)                (rsc + hw->tcs_offset + (reg))  /* command slot set 0, an "active" one */
 #define TCS_IRQ_ENABLE          0x00
 #define TCS_IRQ_STATUS          0x04
 #define TCS_IRQ_CLEAR           0x08
-#define TCS_WAIT_FOR_COMPLETION 0x10
-#define TCS_CONTROL             0x14
-#define TCS_CONTROL_ENABLE      (1u << 16)
-#define TCS_CONTROL_TRIGGER     (1u << 24)
-#define TCS_STATUS              0x18            /* 0 while busy */
-#define TCS_CMD_ENABLE          0x1c
-#define TCS_CMD_MSGID(n)        (0x30 + 20 * (n))
-#define TCS_CMD_ADDR(n)         (0x34 + 20 * (n))
-#define TCS_CMD_DATA(n)         (0x38 + 20 * (n))
 #define MSGID_WRITE_4_BYTES     0x10008
 #define MSGID_RESPONSE          0x100
 
@@ -167,6 +420,7 @@ rpmh_address(const char *name)
 	if (db->magic[0] != 0xdb || db->magic[1] != 0x30 || db->magic[2] != 0x03 || db->magic[3] != 0x0c) {
 		printf("goodix: no command database (magic %02x %02x %02x %02x)\n", db->magic[0], db->magic[1], db->magic[2],
 		    db->magic[3]);
+		hud_log("CDB MAGIC %02X%02X%02X%02X", db->magic[0], db->magic[1], db->magic[2], db->magic[3]);
 		return 0;
 	}
 	strlcpy(id, name, sizeof(id));
@@ -174,7 +428,7 @@ rpmh_address(const char *name)
 		const struct cmd_db_slave *slave = &db->slave[s];
 		const struct cmd_db_entry *entry = (const struct cmd_db_entry *)(db->data + slave->header_offset);
 
-		if (slave->id == 0 || slave->header_offset >= CMD_DB_SIZE - 0x1000 || slave->count > 512) {
+		if (slave->id == 0 || slave->header_offset >= hw->cmd_db_size - 0x1000 || slave->count > 512) {
 			continue;
 		}
 		for (unsigned i = 0; i < slave->count; i++) {
@@ -199,88 +453,147 @@ rpmh_wait(uint32_t reg, uint32_t mask, uint32_t value, const char *what)
 	return false;
 }
 
-/* Send up to three register writes to RPMh and wait until they are done. */
+/* Send up to three register writes to RPMh and wait until they are done. Handles RSC v2.7 and v3.0+. */
 static bool
 rpmh_write(const uint32_t *address, const uint32_t *data, unsigned count)
 {
+	uint32_t rsc_id = rd(rsc);
+	bool v3 = ((rsc_id >> 16) & 0xff) >= 3;
+	uint32_t off_wait = v3 ? 0x20 : 0x10;
+	uint32_t off_ctrl = v3 ? 0x24 : 0x14;
+	uint32_t off_status = v3 ? 0x28 : 0x18;
+	uint32_t off_cmd_en = v3 ? 0x2c : 0x1c;
+	uint32_t off_msgid = v3 ? 0x34 : 0x30;
+	uint32_t off_addr = v3 ? 0x38 : 0x34;
+	uint32_t off_data = v3 ? 0x3c : 0x38;
+	uint32_t off_cmd_status = v3 ? 0x40 : 0x3c;
+	uint32_t cmd_stride = v3 ? 24 : 20;
+	const uint32_t ctrl_enable = 1u << 16, ctrl_trigger = 1u << 24;
 	uint32_t irq_enable = rd(TCS(TCS_IRQ_ENABLE));
+	uint32_t cs0, cs1, cs2;
 	bool done;
 
 	/* the slot set must be idle, and switched off the way the hardware wants it: trigger, then enable */
-	for (int i = 0; rd(TCS(TCS_STATUS)) == 0; i++) {
+	for (int i = 0; rd(TCS(off_status)) == 0; i++) {
 		if (i > 2000) {
 			printf("goodix: RPMh: the command slots stay busy\n");
 			return false;
 		}
 		sleep_us(100);
 	}
-	wr(TCS(TCS_CONTROL), rd(TCS(TCS_CONTROL)) & ~TCS_CONTROL_TRIGGER);
-	wr(TCS(TCS_CONTROL), rd(TCS(TCS_CONTROL)) & ~TCS_CONTROL_ENABLE);
+	wr(TCS(off_ctrl), rd(TCS(off_ctrl)) & ~ctrl_trigger);
+	wr(TCS(off_ctrl), rd(TCS(off_ctrl)) & ~ctrl_enable);
 	wr(TCS(TCS_IRQ_CLEAR), 1);
 	for (unsigned i = 0; i < count; i++) {
-		wr(TCS(TCS_CMD_MSGID(i)), MSGID_WRITE_4_BYTES | MSGID_RESPONSE);
-		wr(TCS(TCS_CMD_ADDR(i)), address[i]);
-		wr(TCS(TCS_CMD_DATA(i)), data[i]);
+		wr(TCS(off_msgid + cmd_stride * i), MSGID_WRITE_4_BYTES | MSGID_RESPONSE);
+		wr(TCS(off_addr + cmd_stride * i), address[i]);
+		wr(TCS(off_data + cmd_stride * i), data[i]);
 	}
-	wr(TCS(TCS_WAIT_FOR_COMPLETION), (1u << count) - 1);
-	wr(TCS(TCS_CMD_ENABLE), (1u << count) - 1);
+	wr(TCS(off_wait), (1u << count) - 1);
+	wr(TCS(off_cmd_en), (1u << count) - 1);
 	wr(TCS(TCS_IRQ_ENABLE), irq_enable | 1);        /* the status bit follows the enable; the interrupt itself stays masked */
-	wr(TCS(TCS_CONTROL), TCS_CONTROL_ENABLE);
-	wr(TCS(TCS_CONTROL), TCS_CONTROL_ENABLE | TCS_CONTROL_TRIGGER);
+	wr(TCS(off_ctrl), ctrl_enable);
+	wr(TCS(off_ctrl), ctrl_enable | ctrl_trigger);
 
 	done = rpmh_wait(TCS_IRQ_STATUS, 1, 1, "the request");
-	wr(TCS(TCS_CONTROL), rd(TCS(TCS_CONTROL)) & ~TCS_CONTROL_TRIGGER);
-	wr(TCS(TCS_CONTROL), rd(TCS(TCS_CONTROL)) & ~TCS_CONTROL_ENABLE);
-	wr(TCS(TCS_CMD_ENABLE), 0);
-	wr(TCS(TCS_WAIT_FOR_COMPLETION), 0);
+	cs0 = count > 0 ? rd(TCS(off_cmd_status)) : 0;
+	cs1 = count > 1 ? rd(TCS(off_cmd_status + cmd_stride)) : 0;
+	cs2 = count > 2 ? rd(TCS(off_cmd_status + cmd_stride * 2)) : 0;
+	hud_log("RPMH %s ST=%X IR=%X C=%X/%X/%X", done ? "OK" : "FAIL", rd(TCS(off_status)), rd(TCS(TCS_IRQ_STATUS)),
+	    cs0, cs1, cs2);
+	wr(TCS(off_ctrl), rd(TCS(off_ctrl)) & ~ctrl_trigger);
+	wr(TCS(off_ctrl), rd(TCS(off_ctrl)) & ~ctrl_enable);
+	wr(TCS(off_cmd_en), 0);
+	wr(TCS(off_wait), 0);
 	wr(TCS(TCS_IRQ_CLEAR), 1);
 	wr(TCS(TCS_IRQ_ENABLE), irq_enable);
 	return done;
 }
 
-/* The chip's I/O supply: 1.8 V from LDO2 of the PM8350C ("ldoc2"). Nothing else is connected to it. */
-static bool
-io_supply_on(void)
-{
-	uint32_t base = rpmh_address("ldoc2");
-	uint32_t address[3] = { base + VRM_VOLTAGE, base + VRM_ENABLE, base + VRM_MODE };
-	uint32_t data[3] = { 1800, 1, VRM_MODE_LDO_HPM };
+/* one user of the operating system's command slots at a time: this driver, and hakios_rpmh_regulator_on() for others */
+static LCK_GRP_DECLARE(rpmh_lck_grp, "hakios-rpmh");
+static LCK_MTX_DECLARE(rpmh_lock, &rpmh_lck_grp);
 
+static bool rpmh_regulator_on_locked(const char *name, uint32_t mv);
+
+static bool
+rpmh_regulator_on(const char *name, uint32_t mv)
+{
+	bool done;
+
+	lck_mtx_lock(&rpmh_lock);
+	done = rpmh_regulator_on_locked(name, mv);
+	lck_mtx_unlock(&rpmh_lock);
+	return done;
+}
+
+/*
+ * For other drivers on mona (hakios.wifi.c: the WCN6750's supplies, which Android's btpower and
+ * icnss2 switch on): a supply on through RPMh, the same way as the touch panel's. Maps mona's RSC
+ * and command database itself if this driver has not started yet.
+ */
+bool
+hakios_rpmh_regulator_on(const char *name, uint32_t mv)
+{
+	bool done;
+
+	lck_mtx_lock(&rpmh_lock);
+	if (rsc == 0 || cmd_db == 0) {
+		hw = &touch_mona;
+		rsc = ml_io_map(hw->rsc_phys, hw->rsc_size);
+		cmd_db = ml_io_map_wcomb(hw->cmd_db_phys, hw->cmd_db_size);
+	}
+	done = rpmh_regulator_on_locked(name, mv);
+	lck_mtx_unlock(&rpmh_lock);
+	return done;
+}
+
+static bool
+rpmh_regulator_on_locked(const char *name, uint32_t mv)
+{
+	uint32_t base = rpmh_address(name);
+	uint32_t address[3] = { base + VRM_VOLTAGE, base + VRM_MODE, base + VRM_ENABLE };
+	uint32_t data[3] = { mv, VRM_MODE_LDO_HPM, 1 };
+	uint32_t rsc_id = rd(rsc);
+	bool v3 = ((rsc_id >> 16) & 0xff) >= 3;
+	uint32_t off_ctrl = v3 ? 0x24 : 0x14, off_status = v3 ? 0x28 : 0x18;
+
+	hud_log("RSC V%u.%u %s=%X", (rsc_id >> 16) & 0xff, (rsc_id >> 8) & 0xff, name, base);
 	/* addresses of regulators ("VRM") have 4 in bits 19:16; anything else is not what we are looking for */
 	if (base == 0 || (base >> 16 & 0xf) != 4) {
-		printf("goodix: RPMh: no regulator \"ldoc2\" (address %#x)\n", base);
+		printf("goodix: RPMh: no regulator \"%s\" (address %#x)\n", name, base);
 		return false;
 	}
-	printf("goodix: RPMh: ldoc2 is at %#x; slot status %#x, control %#x, irq enable %#x status %#x\n", base,
-	    rd(TCS(TCS_STATUS)), rd(TCS(TCS_CONTROL)), rd(TCS(TCS_IRQ_ENABLE)), rd(TCS(TCS_IRQ_STATUS)));
+	printf("goodix: RPMh: RSC v%u.%u, %s at %#x; slot status %#x, control %#x, irq enable %#x status %#x\n",
+	    (rsc_id >> 16) & 0xff, (rsc_id >> 8) & 0xff, name, base, rd(TCS(off_status)), rd(TCS(off_ctrl)),
+	    rd(TCS(TCS_IRQ_ENABLE)), rd(TCS(TCS_IRQ_STATUS)));
 	if (!rpmh_write(address, data, 3)) {
 		return false;
 	}
-	printf("goodix: I/O supply on (1.8 V)\n");
+	printf("goodix: RPMh supply \"%s\" on (%u mV)\n", name, mv);
 	return true;
 }
 
 /* ---- clocks (GCC) -------------------------------------------------------------------------------- */
 
-#define GCC_PHYS                0x00100000UL
-#define GCC_SIZE                0x60000UL
-#define GCC_VOTE                (gcc + 0x52008)         /* the application processor's votes */
-#define VOTE_QUP1_CORE_2X       (1u << 18)
-#define VOTE_QUP1_CORE          (1u << 19)
-#define VOTE_QUP1_M_AHB         (1u << 20)
-#define VOTE_QUP1_S_AHB         (1u << 21)
-#define VOTE_QUP1_SE5           (1u << 27)             /* serial engine 13 is the 6th of the second group */
-#define GCC_QUP1_M_AHB_CBCR     (gcc + 0x18004)         /* bit 31: the clock is off */
-#define GCC_QUP1_S_AHB_CBCR     (gcc + 0x18008)
-#define GCC_QUP1_SE5_CBCR       (gcc + 0x185fc)
-#define GCC_QUP1_SE5_CMD        (gcc + 0x18600)         /* bit 0: take the new configuration */
-#define GCC_QUP1_SE5_CFG        (gcc + 0x18604)         /* [4:0] 2*divider-1, [10:8] source, [13:12] mode */
-#define GCC_QUP1_SE5_DFSR       (gcc + 0x18614)         /* bit 0: the engine chooses among preset rates itself */
-#define GCC_QUP1_SE5_PERF_CFG(l) (gcc + 0x1861c + 4 * (l))
-#define GCC_QUP1_SE5_PERF_M(l)  (gcc + 0x1865c + 4 * (l))
-#define GCC_QUP1_SE5_PERF_N(l)  (gcc + 0x1869c + 4 * (l))
+#define GCC_VOTE                (gcc + hw->gcc_vote)    /* the application processor's votes */
+#define GCC_QUP1_M_AHB_CBCR     (gcc + hw->cbcr_m_ahb)  /* bit 31: the clock is off; bit 1: HW_CTL */
+#define GCC_QUP1_S_AHB_CBCR     (gcc + hw->cbcr_s_ahb)
+#define GCC_QUP1_SE_CBCR        (gcc + hw->cbcr_se)
+#define GCC_QUP1_SE_CMD         (gcc + hw->rcg_cmd)     /* bit 0: take the new configuration */
+#define GCC_QUP1_SE_CFG         (gcc + hw->rcg_cmd + 0x04)      /* [4:0] 2*divider-1, [10:8] source, [13:12] mode */
+#define GCC_QUP1_SE_DFSR        (gcc + hw->rcg_cmd + 0x14)      /* bit 0: the engine chooses among preset rates itself */
+#define GCC_QUP1_SE_PERF_CFG(l) (gcc + hw->rcg_cmd + 0x1c + 4 * (l))
+#define GCC_QUP1_SE_PERF_M(l)   (gcc + hw->rcg_cmd + 0x5c + 4 * (l))
+#define GCC_QUP1_SE_PERF_N(l)   (gcc + hw->rcg_cmd + 0x9c + 4 * (l))
 #define CLOCK_OFF               (1u << 31)
 #define XO_HZ                   19200000
+
+static inline bool
+cbcr_off(uint32_t val)
+{
+	return (val & CLOCK_OFF) && !(val & 2u);
+}
 
 static uint32_t se_source_hz, se_clock_select;
 
@@ -307,12 +620,12 @@ rcg_rate(uint32_t cfg, uint32_t m, uint32_t not_n_minus_m)
 static bool
 clocks_on(void)
 {
-	wr(GCC_VOTE, rd(GCC_VOTE) | VOTE_QUP1_CORE_2X | VOTE_QUP1_CORE | VOTE_QUP1_M_AHB | VOTE_QUP1_S_AHB);
-	if (rd(GCC_QUP1_SE5_DFSR) & 1) {
+	wr(GCC_VOTE, rd(GCC_VOTE) | hw->vote_core_2x | hw->vote_core | hw->vote_m_ahb | hw->vote_s_ahb);
+	if (rd(GCC_QUP1_SE_DFSR) & 1) {
 		/* preset rates: the lowest that is at least 4 MHz */
 		for (uint32_t level = 0; level < 8; level++) {
-			uint32_t hz = rcg_rate(rd(GCC_QUP1_SE5_PERF_CFG(level)), rd(GCC_QUP1_SE5_PERF_M(level)),
-			    rd(GCC_QUP1_SE5_PERF_N(level)));
+			uint32_t hz = rcg_rate(rd(GCC_QUP1_SE_PERF_CFG(level)), rd(GCC_QUP1_SE_PERF_M(level)),
+			    rd(GCC_QUP1_SE_PERF_N(level)));
 
 			if (hz >= 4000000 && (se_source_hz == 0 || hz < se_source_hz)) {
 				se_source_hz = hz;
@@ -321,38 +634,40 @@ clocks_on(void)
 		}
 		if (se_source_hz == 0) {
 			printf("goodix: no usable preset clock rate\n");
+			hud_log("CLK FAIL NO DFS RATE");
 			return false;
 		}
 	} else {
 		/* the crystal, undivided: nothing else has to be running */
-		wr(GCC_QUP1_SE5_CFG, (rd(GCC_QUP1_SE5_CFG) & ~0x371fu) | 1);
-		wr(GCC_QUP1_SE5_CMD, rd(GCC_QUP1_SE5_CMD) | 1);
-		for (int i = 0; i < 500 && (rd(GCC_QUP1_SE5_CMD) & 1); i++) {
+		wr(GCC_QUP1_SE_CFG, (rd(GCC_QUP1_SE_CFG) & ~0x371fu) | 1);
+		wr(GCC_QUP1_SE_CMD, rd(GCC_QUP1_SE_CMD) | 1);
+		for (int i = 0; i < 500 && (rd(GCC_QUP1_SE_CMD) & 1); i++) {
 			sleep_us(10);
 		}
-		if (rd(GCC_QUP1_SE5_CMD) & 1) {
-			printf("goodix: the serial engine's clock does not take its configuration (%#x)\n", rd(GCC_QUP1_SE5_CMD));
+		if (rd(GCC_QUP1_SE_CMD) & 1) {
+			printf("goodix: the serial engine's clock does not take its configuration (%#x)\n", rd(GCC_QUP1_SE_CMD));
+			hud_log("CLK FAIL CMD=%X", rd(GCC_QUP1_SE_CMD));
 			return false;
 		}
 		se_source_hz = XO_HZ;
 		se_clock_select = 0;
 	}
-	wr(GCC_VOTE, rd(GCC_VOTE) | VOTE_QUP1_SE5);
+	wr(GCC_VOTE, rd(GCC_VOTE) | hw->vote_se);
 	for (int i = 0; i < 1000; i++) {
-		if (!((rd(GCC_QUP1_M_AHB_CBCR) | rd(GCC_QUP1_S_AHB_CBCR) | rd(GCC_QUP1_SE5_CBCR)) & CLOCK_OFF)) {
+		if (!cbcr_off(rd(GCC_QUP1_M_AHB_CBCR)) && !cbcr_off(rd(GCC_QUP1_S_AHB_CBCR)) &&
+		    !(rd(GCC_QUP1_SE_CBCR) & CLOCK_OFF)) {
+			hud_log("CLK OK HZ=%u S=%u CB=%X", se_source_hz, se_clock_select, rd(GCC_QUP1_SE_CBCR));
 			return true;
 		}
 		sleep_us(10);
 	}
 	printf("goodix: clocks stay off: %#x %#x %#x\n", rd(GCC_QUP1_M_AHB_CBCR), rd(GCC_QUP1_S_AHB_CBCR),
-	    rd(GCC_QUP1_SE5_CBCR));
+	    rd(GCC_QUP1_SE_CBCR));
+	hud_log("CLK FAIL %X %X %X", rd(GCC_QUP1_M_AHB_CBCR), rd(GCC_QUP1_S_AHB_CBCR), rd(GCC_QUP1_SE_CBCR));
 	return false;
 }
 
 /* ---- SPI through the serial engine (GENI) ---------------------------------------------------------- */
-
-#define SE_PHYS                 0x00a94000UL
-#define SE_SIZE                 0x4000UL
 #define GENI_FORCE_DEFAULT      (se + 0x020)
 #define GENI_OUTPUT_CTRL        (se + 0x024)
 #define GENI_CGC_CTRL           (se + 0x028)
@@ -390,6 +705,7 @@ clocks_on(void)
 #define GENI_TX_WATERMARK       (se + 0x80c)
 #define GENI_RX_WATERMARK       (se + 0x810)
 #define GENI_RX_RFR_WATERMARK   (se + 0x814)
+#define GENI_IOS                (se + 0x908)
 #define SE_DMA_TX_IRQ_CLR       (se + 0xc44)
 #define SE_DMA_RX_IRQ_CLR       (se + 0xd44)
 #define SE_GSI_EVENT_EN         (se + 0xe18)
@@ -402,8 +718,14 @@ clocks_on(void)
 #define M_CMD_ABORT             (1u << 5)
 #define M_ERRORS                ((1u << 1) | (1u << 2) | (1u << 3) | (1u << 24) | (1u << 25) | (1u << 28) | (1u << 29))
 #define SPI_FULL_DUPLEX         (3u << 27)
+#define SPI_TX_RX               (7u << 27)
+#define SPI_FRAGMENTATION       (1u << 2)
+#define SPI_CS_ASSERT           (8u << 27)
+#define SPI_CS_DEASSERT         (9u << 27)
 
 static uint32_t fifo_depth;
+static bool geni_manual_cs;
+static uint32_t geni_spi_op = SPI_FULL_DUPLEX;
 
 /* 0 = ready; otherwise why the engine cannot be used */
 static const char *
@@ -504,6 +826,39 @@ geni_recover(void)
 	wr(GENI_M_IRQ_CLEAR, 0xffffffff);
 }
 
+static bool
+geni_cs_cmd(uint32_t cmd)
+{
+	uint32_t status = 0;
+	uint64_t deadline;
+
+	for (int i = 0; rd(GENI_STATUS) & 1; i++) {
+		if (i > 500) {
+			geni_recover();
+			break;
+		}
+		sleep_us(100);
+	}
+	wr(GENI_M_IRQ_CLEAR, 0xffffffff);
+	wr(GENI_M_CMD0, cmd);
+	clock_interval_to_deadline(50, NSEC_PER_MSEC, &deadline);
+	while (mach_absolute_time() < deadline) {
+		status = rd(GENI_M_IRQ_STATUS);
+		if (status & M_ERRORS) {
+			wr(GENI_M_IRQ_CLEAR, status);
+			geni_recover();
+			return false;
+		}
+		if (status & M_CMD_DONE) {
+			wr(GENI_M_IRQ_CLEAR, status);
+			return true;
+		}
+		sleep_us(10);
+	}
+	geni_recover();
+	return false;
+}
+
 /* One transfer with the chip selected throughout: `length` bytes out (zeros without tx) and as many in. */
 static bool
 geni_transfer(const uint8_t *tx, uint8_t *rx, uint32_t length)
@@ -512,6 +867,10 @@ geni_transfer(const uint8_t *tx, uint8_t *rx, uint32_t length)
 	uint32_t sent = 0, received = 0, status = 0;
 	uint64_t deadline;
 
+	if (geni_manual_cs && !geni_cs_cmd(SPI_CS_ASSERT)) {
+		geni_cs_cmd(SPI_CS_DEASSERT);
+		return false;
+	}
 	for (int i = 0; rd(GENI_STATUS) & 1; i++) {
 		if (i > 2000) {
 			geni_recover();
@@ -522,7 +881,7 @@ geni_transfer(const uint8_t *tx, uint8_t *rx, uint32_t length)
 	wr(GENI_M_IRQ_CLEAR, 0xffffffff);
 	wr(SPI_TX_TRANS_LEN, length);
 	wr(SPI_RX_TRANS_LEN, length);
-	wr(GENI_M_CMD0, SPI_FULL_DUPLEX);
+	wr(GENI_M_CMD0, geni_manual_cs ? (geni_spi_op | SPI_FRAGMENTATION) : geni_spi_op);
 	clock_interval_to_deadline(200, NSEC_PER_MSEC, &deadline);
 	while (mach_absolute_time() < deadline) {
 		while (sent < length && (rd(GENI_TX_FIFO_STATUS) & 0x0fffffff) + 1 < fifo_depth) {
@@ -542,6 +901,9 @@ geni_transfer(const uint8_t *tx, uint8_t *rx, uint32_t length)
 			geni_drain(rx, length, &received);
 			wr(GENI_M_IRQ_CLEAR, status);
 			if (received == length) {
+				if (geni_manual_cs) {
+					geni_cs_cmd(SPI_CS_DEASSERT);
+				}
 				return true;
 			}
 			break;
@@ -552,18 +914,36 @@ geni_transfer(const uint8_t *tx, uint8_t *rx, uint32_t length)
 		    received);
 	}
 	geni_recover();
+	if (geni_manual_cs) {
+		geni_cs_cmd(SPI_CS_DEASSERT);
+	}
 	return false;
+}
+
+static void
+geni_loopback_test(void)
+{
+	static const uint8_t pat[4] = { 0xa5, 0x5a, 0xf1, 0x14 };
+	uint8_t rx[4] = { 0 };
+	bool ok;
+
+	wr(SPI_LOOPBACK, 1);
+	ok = geni_transfer(pat, rx, sizeof(pat));
+	wr(SPI_LOOPBACK, 0);
+	hud_log("LBK %s %02X%02X%02X%02X",
+	    ok && memcmp(pat, rx, sizeof(pat)) == 0 ? "OK" : "FAIL",
+	    rx[0], rx[1], rx[2], rx[3]);
 }
 
 /* ---- SPI by hand, on the same pins ----------------------------------------------------------------- */
 
-static unsigned bitbang_in = PIN_MISO, bitbang_out = PIN_MOSI;
+static unsigned bitbang_in, bitbang_out;
 
 static void
 bitbang_init(void)
 {
-	gpio_output(PIN_CS, true, PULL_NONE, 6);
-	gpio_output(PIN_CLK, false, PULL_NONE, 6);
+	gpio_output(hw->pin_cs, true, PULL_NONE, 6);
+	gpio_output(hw->pin_clk, false, PULL_NONE, 6);
 	gpio_output(bitbang_out, false, PULL_NONE, 6);
 	gpio_configure(bitbang_in, 0, PULL_NONE, 2, false);
 }
@@ -571,21 +951,26 @@ bitbang_init(void)
 static bool
 bitbang_transfer(const uint8_t *tx, uint8_t *rx, uint32_t length)
 {
-	gpio_set(PIN_CS, false);
+	gpio_set(hw->pin_cs, false);
+	sleep_us(2);
 	for (uint32_t i = 0; i < length; i++) {
 		uint8_t out = tx ? tx[i] : 0, in = 0;
 
 		for (int bit = 7; bit >= 0; bit--) {
 			gpio_set(bitbang_out, out >> bit & 1);
-			gpio_set(PIN_CLK, true);
+			sleep_us(1);
+			gpio_set(hw->pin_clk, true);
+			sleep_us(1);
 			in = (uint8_t)(in << 1 | gpio_get(bitbang_in));
-			gpio_set(PIN_CLK, false);
+			gpio_set(hw->pin_clk, false);
 		}
 		if (rx) {
 			rx[i] = in;
 		}
 	}
-	gpio_set(PIN_CS, true);
+	sleep_us(2);
+	gpio_set(hw->pin_cs, true);
+	sleep_us(2);
 	return true;
 }
 
@@ -595,7 +980,7 @@ static bool (*spi_transfer)(const uint8_t *tx, uint8_t *rx, uint32_t length);
 
 #define GOODIX_FW_VERSION       0x10014         /* 28 bytes */
 #define GOODIX_IC_INFO          0x10070         /* a 16-bit length, then that many bytes */
-#define GOODIX_MAX_READ         1024
+#define GOODIX_MAX_READ         2048
 #define GOODIX_MAX_TOUCHES      10
 #define GOODIX_STATUS_TOUCH     0x80
 #define GOODIX_STATUS_REQUEST   0x40
@@ -673,24 +1058,27 @@ le32(const uint8_t *p)
 static void
 touch_reset(void)
 {
-	gpio_set(PIN_RESET, false);
-	sleep_ms(2);
-	gpio_set(PIN_RESET, true);
-	sleep_ms(100);
+	gpio_set(hw->pin_reset, false);
+	sleep_ms(10);
+	gpio_set(hw->pin_reset, true);
+	sleep_ms(120);
 }
 
 /* Is the chip there and running its firmware? Finds where it keeps the touch report. */
 static bool
-goodix_probe(bool verbose)
+goodix_probe(const char *tag, bool verbose)
 {
 	static uint8_t info[GOODIX_MAX_READ];
 	uint8_t version[28];
 	uint32_t length, offset;
 
 	if (!goodix_read(GOODIX_FW_VERSION, version, sizeof(version))) {
+		hud_log("PRO %s READ FAIL", tag);
 		return false;
 	}
 	if (!goodix_checksum_ok(version, sizeof(version))) {
+		hud_log("VER %s %02X%02X%02X%02X %02X%02X%02X%02X", tag, version[0], version[1], version[2],
+		    version[3], version[4], version[5], version[6], version[7]);
 		if (verbose) {
 			printf("goodix: no valid firmware version: %02x %02x %02x %02x %02x %02x %02x %02x ... %02x %02x\n",
 			    version[0], version[1], version[2], version[3], version[4], version[5], version[6], version[7],
@@ -700,14 +1088,17 @@ goodix_probe(bool verbose)
 	}
 	printf("goodix: chip \"%.6s\", firmware \"%.8s\" %02x.%02x.%02x.%02x, sensor %u\n", (const char *)version,
 	    (const char *)version + 10, version[18], version[19], version[20], version[21], version[23]);
+	hud_log("CHIP %s %.6s %02X.%02X", tag, (const char *)version, version[18], version[19]);
 
 	if (!goodix_read(GOODIX_IC_INFO, info, 2)) {
+		hud_log("IC %s READ2 FAIL", tag);
 		return false;
 	}
 	length = le16(info);
 	if (length < 40 || length >= GOODIX_MAX_READ || !goodix_read(GOODIX_IC_INFO, info, length) ||
 	    !goodix_checksum_ok(info, length)) {
 		printf("goodix: bad chip description (length %u)\n", length);
+		hud_log("IC %s FAIL LEN=%u", tag, length);
 		return false;
 	}
 	/* the length, the version (16 bytes), the features (10), four counts, then five lists of 16-bit numbers */
@@ -733,6 +1124,7 @@ goodix_probe(bool verbose)
 		}
 	}
 	printf("goodix: touch report at %#x, coordinates up to %u x %u\n", touch_address, max_x, max_y);
+	hud_log("IC LEN=%u TA=%X %uX%u", length, touch_address, max_x, max_y);
 	return touch_address != 0;
 }
 
@@ -1079,9 +1471,9 @@ focaltech_enter_boot_rom(void)
 	uint8_t boot_high = 0, boot_low = 0;
 
 	for (int cnt = 0; cnt < 3; cnt++) {
-		gpio_set(PIN_RESET, false);
+		gpio_set(hw->pin_reset, false);
 		sleep_ms(1);
-		gpio_set(PIN_RESET, true);
+		gpio_set(hw->pin_reset, true);
 		sleep_ms(FTS_CMD_START_DELAY + cnt * 8);
 		if (focaltech_read_boot_id(&boot_high, &boot_low) &&
 		    boot_high == 0x56 && boot_low == 0x62) {
@@ -1312,13 +1704,14 @@ touch_chip_detect(void)
 }
 
 static bool
-chip_probe(bool verbose)
+chip_probe(const char *tag, bool verbose)
 {
 	if (touch_chip == TOUCH_FOCALTECH) {
+		(void)tag;
 		return focaltech_probe(verbose);
 	}
 	touch_reset();
-	return goodix_probe(verbose);
+	return goodix_probe(tag, verbose);
 }
 
 static void
@@ -1337,32 +1730,40 @@ static void
 show_state(const char *when)
 {
 	printf("goodix: %s: votes %#x, clocks %#x %#x %#x, rate cfg %#x dfs %#x; pins cs/clk/mosi/miso cfg %#x %#x %#x %#x,"
-	    " reset %#x/%u, int %#x/%u, avdd %#x/%u, straps %u %u\n", when, rd(GCC_VOTE), rd(GCC_QUP1_M_AHB_CBCR),
-	    rd(GCC_QUP1_S_AHB_CBCR), rd(GCC_QUP1_SE5_CBCR), rd(GCC_QUP1_SE5_CFG), rd(GCC_QUP1_SE5_DFSR), rd(GPIO_CFG(PIN_CS)),
-	    rd(GPIO_CFG(PIN_CLK)), rd(GPIO_CFG(PIN_MOSI)), rd(GPIO_CFG(PIN_MISO)), rd(GPIO_CFG(PIN_RESET)),
-	    rd(GPIO_IO(PIN_RESET)), rd(GPIO_CFG(PIN_INT)), rd(GPIO_IO(PIN_INT)), rd(GPIO_CFG(PIN_AVDD)), rd(GPIO_IO(PIN_AVDD)),
-	    gpio_get(68), gpio_get(96));
+	    " reset %#x/%u, int %#x/%u, pwr %#x/%u, straps %u %u\n", when, rd(GCC_VOTE), rd(GCC_QUP1_M_AHB_CBCR),
+	    rd(GCC_QUP1_S_AHB_CBCR), rd(GCC_QUP1_SE_CBCR), rd(GCC_QUP1_SE_CFG), rd(GCC_QUP1_SE_DFSR),
+	    rd(GPIO_CFG(hw->pin_cs)), rd(GPIO_CFG(hw->pin_clk)), rd(GPIO_CFG(hw->pin_mosi)),
+	    rd(GPIO_CFG(hw->pin_miso)), rd(GPIO_CFG(hw->pin_reset)), rd(GPIO_IO(hw->pin_reset)),
+	    rd(GPIO_CFG(hw->pin_int)), rd(GPIO_IO(hw->pin_int)), rd(GPIO_CFG(hw->pin_power_gpio)),
+	    rd(GPIO_IO(hw->pin_power_gpio)), hw->use_strap_detect ? gpio_get(PIN_FOCALTECH_ID) : 0u,
+	    hw->use_strap_detect ? gpio_get(PIN_GOODIX_ID) : 0u);
 }
 
 /* Power the chip up from nothing, in the vendor driver's order. */
 static void
 power_on(void)
 {
-	gpio_output(PIN_RESET, false, PULL_UP, 8);
-	gpio_configure(PIN_INT, 0, PULL_UP, 8, false);
-	io_supply_on();
-	sleep_ms(3);
-	gpio_output(PIN_AVDD, true, PULL_NONE, 2);
+	gpio_output(hw->pin_reset, false, PULL_UP, 8);
+	gpio_configure(hw->pin_int, 0, PULL_UP, 8, false);
+	if (hw->avdd_on_rpmh) {
+		gpio_output(hw->pin_power_gpio, true, PULL_NONE, 2);
+		sleep_ms(3);
+		rpmh_regulator_on(hw->rpmh_name, hw->rpmh_mv);
+	} else {
+		rpmh_regulator_on(hw->rpmh_name, hw->rpmh_mv);
+		sleep_ms(3);
+		gpio_output(hw->pin_power_gpio, true, PULL_NONE, 2);
+	}
 	sleep_ms(15);
 }
 
 static void
 use_engine_pins(void)
 {
-	gpio_configure(PIN_MISO, PIN_FUNCTION_SPI, PULL_NONE, 6, false);
-	gpio_configure(PIN_MOSI, PIN_FUNCTION_SPI, PULL_NONE, 6, false);
-	gpio_configure(PIN_CLK, PIN_FUNCTION_SPI, PULL_NONE, 6, false);
-	gpio_configure(PIN_CS, PIN_FUNCTION_SPI, PULL_NONE, 6, false);
+	gpio_configure(hw->pin_miso, hw->pin_spi_func, PULL_NONE, 6, false);
+	gpio_configure(hw->pin_mosi, hw->pin_spi_func, PULL_NONE, 6, false);
+	gpio_configure(hw->pin_clk, hw->pin_spi_func, PULL_NONE, 6, false);
+	gpio_configure(hw->pin_cs, hw->pin_spi_func, PULL_NONE, 6, false);
 }
 
 static const char *
@@ -1371,20 +1772,77 @@ chip_name(void)
 	return touch_chip == TOUCH_FOCALTECH ? "focaltech" : "goodix";
 }
 
+static void
+mona_spmi_check_l28(void)
+{
+	vm_offset_t core = ml_io_map(0x0c400000UL, 0x3000UL);
+	vm_offset_t obs = ml_io_map(0x0c440000UL, 0x10000UL);
+	uint32_t ver = rd(core + 0x000);
+	uint32_t nch = rd(core + 0x004) & 0x7ff;
+	uint32_t stride = ((ver >> 28) >= 7) ? 0x20u : 0x80u;
+	uint32_t map_base = ((ver >> 28) >= 7) ? 0x2000u : 0x900u;
+	int ch = -1;
+
+	if (nch > 1024) {
+		nch = 1024;
+	}
+	for (uint32_t i = 0; i < nch; i++) {
+		if (((rd(core + map_base + 4 * i) >> 8) & 0xfff) == 0x15b) {
+			ch = (int)i;
+			break;
+		}
+	}
+	if (ch < 0) {
+		hud_log("SPMI V=%X N=%u L28=NF", ver, nch);
+		return;
+	}
+	vm_offset_t c = obs + (vm_offset_t)ch * stride;
+	uint8_t s1 = 0, vl = 0, vh = 0, en = 0;
+	const uint8_t regs[4] = { 0x08, 0x40, 0x41, 0x46 };
+	uint8_t *vals[4] = { &s1, &vl, &vh, &en };
+
+	for (int k = 0; k < 4; k++) {
+		wr(c + 0x00, (1u << 27) | ((uint32_t)regs[k] << 4));
+		for (int t = 0; t < 2000 && !(rd(c + 0x08) & 1); t++) {
+			sleep_us(1);
+		}
+		if (rd(c + 0x08) & 1) {
+			*vals[k] = (uint8_t)rd(c + 0x18);
+		}
+	}
+	hud_log("SPMI V=%X CH=%d S=%02X V=%02X%02X E=%02X", ver, ch, s1, vh, vl, en);
+}
+
 static bool
 bring_up(void)
 {
 	const char *problem = "its clocks cannot be turned on";
 
 	show_state("as found");
-	touch_chip = touch_chip_detect();
-	printf("goodix: ID gpio96=%u gpio68=%u: selected %s\n", gpio_get(PIN_GOODIX_ID),
-	    gpio_get(PIN_FOCALTECH_ID), chip_name());
+	hud_log("V0=%X C=%X/%X", rd(GCC_VOTE), rd(GCC_QUP1_SE_CBCR), rd(GCC_QUP1_SE_DFSR));
+	hud_log("P0 CS=%X CK=%X MO=%X MI=%X", rd(GPIO_CFG(hw->pin_cs)) & 0x1fff,
+	    rd(GPIO_CFG(hw->pin_clk)) & 0x1fff, rd(GPIO_CFG(hw->pin_mosi)) & 0x1fff,
+	    rd(GPIO_CFG(hw->pin_miso)) & 0x1fff);
+	hud_log("CTL0 RST=%X/%u INT=%X/%u PWR=%X/%u", rd(GPIO_CFG(hw->pin_reset)) & 0x1fff,
+	    rd(GPIO_IO(hw->pin_reset)) & 1u, rd(GPIO_CFG(hw->pin_int)) & 0x1fff,
+	    rd(GPIO_IO(hw->pin_int)) & 1u, rd(GPIO_CFG(hw->pin_power_gpio)) & 0x1fff,
+	    rd(GPIO_IO(hw->pin_power_gpio)) & 1u);
+	if (hw->use_strap_detect) {
+		touch_chip = touch_chip_detect();
+		printf("goodix: ID gpio96=%u gpio68=%u: selected %s\n", gpio_get(PIN_GOODIX_ID),
+		    gpio_get(PIN_FOCALTECH_ID), chip_name());
+	} else {
+		touch_chip = TOUCH_GOODIX;
+		printf("goodix: platform %s: selected goodix (SE %#lx, pins %u/%u/%u/%u, int %u, rst %u, pwr %u)\n",
+		    hw->name, (unsigned long)hw->se_phys, hw->pin_miso, hw->pin_mosi, hw->pin_clk, hw->pin_cs,
+		    hw->pin_int, hw->pin_reset, hw->pin_power_gpio);
+	}
 	power_on();
 
 	if (clocks_on()) {
 		printf("goodix: serial engine: firmware %#x, interface %#x, parameters %#x, source clock %u Hz (select %u)\n",
 		    rd(GENI_FW_REVISION_RO), rd(GENI_IF_DISABLE_RO), rd(SE_HW_PARAM_0), se_source_hz, se_clock_select);
+		hud_log("SE FW=%X IF=%X P0=%X", rd(GENI_FW_REVISION_RO), rd(GENI_IF_DISABLE_RO), rd(SE_HW_PARAM_0));
 		uint32_t spi_hz = 1000000;
 
 		/* boot-arg touch_spi_hz=N: the bus at N Hz (Android's device tree gives the chip 5 MHz) */
@@ -1394,13 +1852,68 @@ bring_up(void)
 		}
 		printf("goodix: the bus at %u Hz\n", spi_hz);
 		problem = geni_spi_init(spi_hz);
+		if (problem != NULL) {
+			hud_log("SE ERR: %.28s", problem);
+		}
 	}
 	if (problem == NULL) {
 		use_engine_pins();
 		spi_transfer = geni_transfer;
+		if (hud_on) {
+			geni_loopback_test();
+		}
 		show_state("powered, on the serial engine");
-		if (chip_probe(true)) {
+		if (chip_probe("ENG", true)) {
 			return true;
+		}
+		hud_log("CTL1 R=%X/%X I=%X/%X P=%X/%X",
+		    rd(GPIO_CFG(hw->pin_reset)) & 0x1fff, rd(GPIO_IO(hw->pin_reset)),
+		    rd(GPIO_CFG(hw->pin_int)) & 0x1fff, rd(GPIO_IO(hw->pin_int)),
+		    rd(GPIO_CFG(hw->pin_power_gpio)) & 0x1fff, rd(GPIO_IO(hw->pin_power_gpio)));
+		hud_log("P1 CS=%X CK=%X MO=%X MI=%X IOS=%X",
+		    rd(GPIO_CFG(hw->pin_cs)) & 0x1fff, rd(GPIO_CFG(hw->pin_clk)) & 0x1fff,
+		    rd(GPIO_CFG(hw->pin_mosi)) & 0x1fff, rd(GPIO_CFG(hw->pin_miso)) & 0x1fff,
+		    rd(GENI_IOS) & 0xff);
+		if (hw == &touch_mona) {
+			geni_manual_cs = true;
+			if (chip_probe("ENGCS", true)) {
+				return true;
+			}
+			geni_manual_cs = false;
+			if (rpmh_regulator_on("ldob21", 1800)) {
+				sleep_ms(15);
+				gpio_set(hw->pin_reset, false);
+				sleep_ms(10);
+				gpio_set(hw->pin_reset, true);
+				sleep_ms(200);
+				hud_log("L21 INT=%u RST=%u PWR=%u",
+				    gpio_get(hw->pin_int) ? 1u : 0u,
+				    gpio_get(hw->pin_reset) ? 1u : 0u,
+				    gpio_get(hw->pin_power_gpio) ? 1u : 0u);
+				if (goodix_probe("L21E", true)) {
+					return true;
+				}
+				geni_manual_cs = true;
+				if (goodix_probe("L21C", true)) {
+					return true;
+				}
+				geni_manual_cs = false;
+			}
+			if (hud_on) {
+				mona_spmi_check_l28();
+				geni_spi_op = SPI_TX_RX;
+				if (goodix_probe("ENG7", true)) {
+					return true;
+				}
+				geni_spi_op = SPI_FULL_DUPLEX;
+				wr(SPI_CPOL, 4);
+				wr(SPI_CPHA, 1);
+				if (goodix_probe("ENGM3", true)) {
+					return true;
+				}
+				wr(SPI_CPOL, 0);
+				wr(SPI_CPHA, 0);
+			}
 		}
 		printf("goodix: %s did not answer through the serial engine; trying the pins by hand\n", chip_name());
 	} else {
@@ -1410,12 +1923,51 @@ bring_up(void)
 	/* by hand; which of the two data pins is the input is not written down anywhere, so try both */
 	spi_transfer = bitbang_transfer;
 	for (int attempt = 0; attempt < 2; attempt++) {
-		bitbang_in = attempt == 0 ? PIN_MISO : PIN_MOSI;
-		bitbang_out = attempt == 0 ? PIN_MOSI : PIN_MISO;
+		bitbang_in = attempt == 0 ? hw->pin_miso : hw->pin_mosi;
+		bitbang_out = attempt == 0 ? hw->pin_mosi : hw->pin_miso;
 		bitbang_init();
-		if (chip_probe(true)) {
+		if (attempt == 0 && hud_on) {
+			hud_log("BBIO CS=%X CK=%X MO=%X MI=%X",
+			    rd(GPIO_IO(hw->pin_cs)), rd(GPIO_IO(hw->pin_clk)),
+			    rd(GPIO_IO(hw->pin_mosi)), rd(GPIO_IO(hw->pin_miso)));
+		}
+		if (chip_probe(attempt == 0 ? "BB0" : "BB1", true)) {
 			printf("goodix: %s answers on pins driven by hand (data in on gpio%u)\n", chip_name(), bitbang_in);
 			return true;
+		}
+	}
+	if (hud_on && touch_chip == TOUCH_GOODIX) {
+		uint8_t rbuf[8];
+
+		bitbang_in = hw->pin_miso;
+		bitbang_out = hw->pin_mosi;
+		bitbang_init();
+		gpio_configure(hw->pin_miso, 0, PULL_UP, 2, false);
+		sleep_us(10);
+		hud_log("MISO_PU=%u", gpio_get(hw->pin_miso) ? 1u : 0u);
+		gpio_configure(hw->pin_miso, 0, PULL_NONE, 2, false);
+
+		memset(spi_tx, 0, 16);
+		memset(spi_rx, 0, 16);
+		spi_tx[0] = 0xf1;
+		spi_tx[1] = 0x00;
+		spi_tx[2] = 0x01;
+		spi_tx[3] = 0x00;
+		spi_tx[4] = 0x14;
+		spi_tx[5] = spi_tx[6] = spi_tx[7] = 0xff;
+		if (bitbang_transfer(spi_tx, spi_rx, 16)) {
+			hud_log("RAW14 %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X",
+			    spi_rx[4], spi_rx[5], spi_rx[6], spi_rx[7],
+			    spi_rx[8], spi_rx[9], spi_rx[10], spi_rx[11],
+			    spi_rx[12], spi_rx[13], spi_rx[14], spi_rx[15]);
+		}
+		if (goodix_read(0x1000c, rbuf, sizeof(rbuf))) {
+			hud_log("R0C %02X%02X%02X%02X %02X%02X%02X%02X",
+			    rbuf[0], rbuf[1], rbuf[2], rbuf[3], rbuf[4], rbuf[5], rbuf[6], rbuf[7]);
+		}
+		if (goodix_read(0xc000, rbuf, sizeof(rbuf))) {
+			hud_log("RC0 %02X%02X%02X%02X %02X%02X%02X%02X",
+			    rbuf[0], rbuf[1], rbuf[2], rbuf[3], rbuf[4], rbuf[5], rbuf[6], rbuf[7]);
 		}
 	}
 	show_state("no answer");
@@ -1437,6 +1989,22 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 	unsigned idle = 0, idle_looks;
 	uint32_t poll_us = 8000, latency = 0, reads = 0;
 	uint64_t before = 0, reading = 0;
+	DTEntry entry;
+	void const *prop;
+	unsigned int prop_size;
+	bool dt_ok;
+
+	PE_parse_boot_argn("touch_hud", &hud_on, sizeof(hud_on));
+	dt_ok = SecureDTLookupEntry(NULL, "/arm-io", &entry) == kSuccess &&
+	    SecureDTGetProperty(entry, "device_type", &prop, &prop_size) == kSuccess;
+	if (dt_ok && prop_size >= 4 && strncmp((const char *)prop, "mona", 4) == 0) {
+		hw = &touch_mona;
+	} else {
+		hw = &touch_redwood;
+	}
+	max_x = hw->default_max_x;
+	max_y = hw->default_max_y;
+	printf("goodix: platform %s\n", hw->name);
 
 	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
 	PE_parse_boot_argn("touch_lat", &latency, sizeof(latency));
@@ -1445,18 +2013,37 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	idle_looks = 80000 / poll_us;   /* a report read every 80 ms even with the line high, in case it is missed */
 
-	tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
-	gcc = ml_io_map(GCC_PHYS, GCC_SIZE);
-	se = ml_io_map(SE_PHYS, SE_SIZE);
-	rsc = ml_io_map(RSC_PHYS, RSC_SIZE);
-	cmd_db = ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);      /* memory, not registers: no alignment rules */
+	tlmm = ml_io_map(hw->tlmm_phys, hw->tlmm_size);
+	gcc = ml_io_map(hw->gcc_phys, hw->gcc_size);
+	se = ml_io_map(hw->se_phys, hw->se_size);
+	rsc = ml_io_map(hw->rsc_phys, hw->rsc_size);
+	cmd_db = ml_io_map_wcomb(hw->cmd_db_phys, hw->cmd_db_size);      /* memory, not registers: no alignment rules */
+	hud_log("PLAT %s DT=%u SE=%lX", hw->name, dt_ok ? 1u : 0u, (unsigned long)hw->se_phys);
 
 	if (!bring_up()) {
 		printf("goodix: no %s touch screen\n", chip_name());
+		hud_log("NO_TOUCH INT=%u", gpio_get(hw->pin_int) ? 1u : 0u);
+		for (int k = 0; hud_on && k < 120; k++) {
+			hud_draw();
+			sleep_ms(500);
+		}
 		thread_terminate(current_thread());
 		return;
 	}
 	printf("goodix: %s touch screen ready; the interrupt line is looked at every %u us\n", chip_name(), poll_us);
+	hud_log("READY TA=%X %uX%u", touch_address, max_x, max_y);
+	{
+		extern int real_ncpus;
+		extern uint32_t hakios_cpufreq_mhz[3], hakios_cpufreq_hw[3];
+		extern uint32_t hakios_cpufreq_spd_before, hakios_cpufreq_spd_after;
+		extern bool hakios_ddr_voted_ok;
+		extern uint32_t hakios_adreno_done_step, hakios_adreno_failed_step;
+		extern uint32_t hakios_adreno_diag1, hakios_adreno_diag2;
+		hud_log("CPU=%d F=%u/%u S=%u->%u", real_ncpus, hakios_cpufreq_mhz[0],
+		    hakios_cpufreq_mhz[1], hakios_cpufreq_spd_before, hakios_cpufreq_spd_after);
+		hud_log("ADR=%u/%u D=%X/%X", hakios_adreno_done_step, hakios_adreno_failed_step,
+		    hakios_adreno_diag1, hakios_adreno_diag2);
+	}
 	{
 		uint32_t rate = 0;
 
@@ -1473,7 +2060,7 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 		uint64_t looked = micros_now(), read_at;
 
 		/* the interrupt line is low while a report waits; look anyway every 80 ms in case it is missed */
-		if (!gpio_get(PIN_INT)) {
+		if (!gpio_get(hw->pin_int)) {
 			idle = 0;
 			chip_poll();
 			read_at = micros_now();
@@ -1489,11 +2076,16 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 			reading += micros_now() - looked;
 		}
 		before = looked;
+		if (hud_on && tick % (500000 / poll_us) == 0) {
+			extern int real_ncpus;
+			hud_set_live("C=%d INT=%u P=%u R=%u T=%u %u,%u", real_ncpus, gpio_get(hw->pin_int) ? 1u : 0u,
+			    seen.polls, seen.reports, seen.touches, seen.last_x, seen.last_y);
+		}
 		if (tick % (60 * (1000000 / poll_us)) == 0) {
 			printf("%s: so far %u reports in %u looks (%u bad), %u finger positions, the last at %u, %u; "
 			    "interrupt line %s; a report takes %llu us to read; the line looked at every %u us, reports %s a second\n",
 			    chip_name(), seen.reports, seen.polls, seen.bad, seen.touches, seen.last_x, seen.last_y,
-			    gpio_get(PIN_INT) ? "high" : "low", reads ? reading / reads : 0, poll_us, report_rate);
+			    gpio_get(hw->pin_int) ? "high" : "low", reads ? reading / reads : 0, poll_us, report_rate);
 		}
 		sleep_us(poll_us);
 	}

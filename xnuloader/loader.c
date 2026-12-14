@@ -10,12 +10,20 @@
  *   - exits boot services, turns the MMU off and jumps to the kernel entry
  */
 #include "efi.h"
+#include "window_select.h"
 #include "identity.h"         /* who iOS shall think we are: from the iPhone's own device tree (mkidentity.py) */
+#if defined(HAKIOS_PLATFORM_MONA)
+#include "splash_render.h"
+#endif
 
 /* ------------------------------------------------------------------------ */
 /* Fixed conventions shared with the boot shim, the packer and the kernel   */
 
+#if defined(HAKIOS_PLATFORM_MONA)
 #define PAYLOAD_BASE        0xF0000000ULL
+#else
+#define PAYLOAD_BASE        0xC0000000ULL
+#endif
 #define PAYLOAD_MAGIC       0x50554E58u /* "XNUP" */
 
 struct payload_header { uint32_t magic; uint32_t size; };
@@ -83,7 +91,7 @@ struct segment_command_64 {
 
 static efi_system_table *ST;
 static efi_boot_services *BS;
-static efi_handle IMAGE;
+static efi_handle IMAGE __attribute__((unused));
 
 static char log_buf[32768];
 static uint32_t log_len;
@@ -177,6 +185,11 @@ put_char(char c)
 	if (log_len < sizeof(log_buf) - 1) {
 		log_buf[log_len++] = c;
 	}
+#if defined(HAKIOS_PLATFORM_MONA)
+	if (!screen_quiet) {
+		splash_console_putc(c);
+	}
+#endif
 	if (ST->con_out != NULL && !screen_quiet) {
 		if (c == '\n') {
 			w[0] = '\r', w[1] = '\n';
@@ -251,6 +264,16 @@ clean_dcache(uint64_t start, uint64_t end)
 	__asm__ volatile ("dsb sy");
 }
 
+static void
+invalidate_icache(uint64_t start, uint64_t end)
+{
+	uint64_t line = 4ULL << (READ_SYSREG(CTR_EL0) & 0xF);
+	for (uint64_t p = start & ~(line - 1); p < end; p += line) {
+		__asm__ volatile ("ic ivau, %0" : : "r" (p));
+	}
+	__asm__ volatile ("dsb ish\nic ialluis\ndsb ish\nisb" ::: "memory");
+}
+
 /* ------------------------------------------------------------------------ */
 /* Log persistence: raw write to a GPT partition (phone only)               */
 
@@ -260,6 +283,7 @@ find_log_partition(void)
 	static const efi_guid part_guid = EFI_PARTITION_INFO_GUID;
 	static const efi_guid blk_guid = EFI_BLOCK_IO_GUID;
 	static const char16 want[] = LOG_PARTITION;
+	static const char16 want_kpan[] = u"kpan";
 	efi_handle *handles;
 	uint64_t count;
 
@@ -278,6 +302,15 @@ find_log_partition(void)
 			if (info->name[k] != want[k]) {
 				match = 0;
 				break;
+			}
+		}
+		if (!match) {
+			match = 1;
+			for (unsigned k = 0; k < sizeof(want_kpan) / sizeof(want_kpan[0]); k++) {
+				if (info->name[k] != want_kpan[k]) {
+					match = 0;
+					break;
+				}
 			}
 		}
 		if (match && !EFI_ERROR(BS->handle_protocol(handles[i], &blk_guid, (void **)&bio))) {
@@ -380,7 +413,9 @@ write_logs(const char *klog, uint64_t klog_len)
 static void
 flush_log(void)
 {
+#if !defined(HAKIOS_PLATFORM_MONA)
 	write_logs(NULL, 0);
+#endif
 }
 
 /* ------------------------------------------------------------------------ */
@@ -526,7 +561,7 @@ struct platform {
 	uint32_t small_cores;            /* a bit for each of the slower cores, by number: "small-core" in the device tree */
 };
 
-static const struct platform platform_qemu_virt = {
+static const struct platform platform_qemu_virt __attribute__((unused)) = {
 	.name = "qemu-virt", .io_base = 0x08000000, .io_size = 0x08000000,
 	.gic_dist = 0x08000000, .gic_redist = 0x080A0000, .uart = 0x09000000, .psci_hvc = 1,
 	.cores = 8, .core_shift = 0,
@@ -551,6 +586,22 @@ static const struct platform platform_redwood = {
 	.small_cores = 0x0f,
 };
 
+/*
+ * Moto G Stylus 2025 T-Mobile (mona, XT2517-1, SM6475).
+ * GIC registers and PSCI method come from the running phone's FDT, captured
+ * on V2VAS35.29-49-1. Select explicitly when building: HAKIOS_PLATFORM=mona.
+ * The initial port exposes only the current core. CPU bring-up, proprietary
+ * watchdog calls and charger protocols need independent Moto validation.
+ * The display comes from this phone's GOP; no POCO framebuffer address is used.
+ */
+static const struct platform platform_mona = {
+	.name = "mona", .io_base = 0x00400000, .io_size = 0x3FC00000,
+	.gic_dist = 0x17200000, .gic_redist = 0x17260000, .uart = 0,
+	.psci_hvc = 0, .log_other_cpu = 0,
+	.cores = 8, .core_shift = 8,
+	.small_cores = 0x0f,
+};
+
 /* ------------------------------------------------------------------------ */
 
 static void
@@ -558,7 +609,33 @@ reboot(void)
 {
 	hc_take_back("before the reset");
 	flush_log();
+#if defined(HAKIOS_PLATFORM_MONA)
+	__asm__ volatile (
+		"movz x0, #0x0008\n"
+		"movk x0, #0x8600, lsl #16\n"
+		"mov x1, #10\n"
+		"mov x2, #10\n"
+		"mov x3, xzr\n"
+		"smc #0\n"
+		"movz x0, #0x0007\n"
+		"movk x0, #0x8600, lsl #16\n"
+		"mov x1, xzr\n"
+		"mov x2, xzr\n"
+		"mov x3, xzr\n"
+		"smc #0\n"
+		::: "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17"
+	);
+#endif
 	ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
+	/* Fallback: direct hardware PSCI SYSTEM_RESET via SMC */
+	__asm__ volatile (
+		"movz w0, #9\n"
+		"movk w0, #0x8400, lsl #16\n"
+		"mov x1, xzr\n"
+		"mov x2, xzr\n"
+		"mov x3, xzr\n"
+		"smc #0\n"
+	);
 	for (;;) {
 	}
 }
@@ -646,7 +723,7 @@ __asm__ (
         "  mrs x9, sctlr_el1\n"
         "  bic x9, x9, #0x1\n"
         "  bic x9, x9, #0x4\n"
-        "  bic x9, x9, #0x1000\n"
+        /* Note: Keep I (bit 12) enabled under Gunyah to avoid Device-memory instruction abort */
         "  msr sctlr_el1, x9\n"
         "  isb\n"
         "  adrp x10, loader_ctx\n"
@@ -818,7 +895,7 @@ __asm__ (
         "  mrs x9, sctlr_el1\n"
         "  bic x9, x9, #0x1\n"
         "  bic x9, x9, #0x4\n"
-        "  bic x9, x9, #0x1000\n"
+        /* Note: Keep I (bit 12) enabled under Gunyah to avoid Device-memory instruction abort */
         "  msr sctlr_el1, x9\n"
         "  isb\n"
         "  adrp x10, loader_ctx\n"
@@ -848,7 +925,11 @@ __asm__ (
 
 static uint64_t smc_call(uint64_t id, uint64_t a1, uint64_t a2, uint64_t *r1, uint64_t *r2);
 static uint64_t smc_x3;
-static const struct platform *PLAT;
+#if defined(HAKIOS_PLATFORM_MONA)
+static const struct platform *PLAT = &platform_mona;
+#else
+static const struct platform *PLAT = &platform_qemu_virt;
+#endif
 static void clean_dcache(uint64_t start, uint64_t end);
 static void flush_dcache(uint64_t start, uint64_t end);
 
@@ -2166,15 +2247,13 @@ charger_start(void)
 	static const efi_guid qcom_charger_guid = QCOM_CHARGER_GUID;
 	efi_status ex_status, qcom_status, init_status = 0;
 
-	if (charger_enabled || PLAT != &platform_redwood) {
+	if (charger_enabled || (PLAT != &platform_redwood && PLAT != &platform_mona)) {
 		return;
 	}
 	ex_status = BS->locate_protocol(&charger_ex_guid, NULL, (void **)&CHARGER_EX);
 	qcom_status = BS->locate_protocol(&qcom_charger_guid, NULL, (void **)&QCOM_CHARGER);
-	if (!EFI_ERROR(qcom_status) && QCOM_CHARGER != NULL) {
-		/* Re-open the driver's status path after QcomChargerApp handed off to the OS. */
-		init_status = QCOM_CHARGER->initialize(1);
-	}
+	/* Do NOT call QCOM_CHARGER->initialize(1): on Mona it arms an async battery-check timer */
+	/* that re-runs UsbStartController and corrupts UsbfnDwc3Dxe while fastboot is active. */
 	charger_enabled = (!EFI_ERROR(ex_status) && CHARGER_EX != NULL) ||
 	    (!EFI_ERROR(qcom_status) && QCOM_CHARGER != NULL);
 	print("battery: ChargerEx=%x QcomCharger=%x init=%x shared=%x\n", ex_status, qcom_status, init_status,
@@ -2184,6 +2263,25 @@ charger_start(void)
 	    (uint64_t)(int64_t)charger_shared.soc_percent, (uint64_t)(int64_t)charger_shared.voltage_mv,
 	    (uint64_t)(int64_t)charger_shared.current_ma, (uint64_t)(int64_t)charger_shared.temperature_c,
 	    (uint64_t)charger_shared.charger_action);
+	efi_status exit_status = 0;
+	if (!EFI_ERROR(qcom_status) && QCOM_CHARGER != NULL) {
+		if (QCOM_CHARGER->exit != NULL) {
+			exit_status = QCOM_CHARGER->exit();
+			uintptr_t exit_fn = (uintptr_t)QCOM_CHARGER->exit;
+			uintptr_t qcom_base = exit_fn - 0x15c8;
+			if (*(volatile uint32_t *)(qcom_base + 0x2250) == 0xd10143ff) {
+				*(volatile uint32_t *)(qcom_base + 0x2250) = 0xd2800000; /* mov x0, xzr */
+				*(volatile uint32_t *)(qcom_base + 0x2254) = 0xd65f03c0; /* ret */
+				*(volatile uint32_t *)(qcom_base + 0xc324) = 0xd2800000; /* mov x0, xzr */
+				*(volatile uint32_t *)(qcom_base + 0xc328) = 0xd65f03c0; /* ret */
+				*(volatile uint32_t *)(qcom_base + 0x5c00) = 0xd65f03c0; /* ret (timer_func) */
+				clean_dcache(qcom_base + 0x1000, qcom_base + 0xe000);
+				invalidate_icache(qcom_base + 0x1000, qcom_base + 0xe000);
+				print("battery: QcomCharger neutralized (base=%x)\n", qcom_base);
+			}
+		}
+	}
+	print("battery: exit=%x (wdog off)\n", exit_status);
 }
 
 /* For the record: how much the kernel on the other core has logged so far, and the end of it. */
@@ -2382,7 +2480,6 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 #define VIRT_WDT_SET_TIME  0x86000008u
 #define WDT_BITE_MS        30000u
 
-static const struct platform *PLAT;
 static int wdt_armed;
 
 static uint64_t smc_x3;             /* the fourth argument register, for the one call that has one */
@@ -2406,25 +2503,80 @@ smc_call(uint64_t id, uint64_t a1, uint64_t a2, uint64_t *r1, uint64_t *r2)
 	return x0;
 }
 
-static void
-wdt_pet(void)
-{
-	if (wdt_armed) {
-		smc_call(VIRT_WDT_PET, 0, 0, NULL, NULL);
-	}
-}
+static efi_qcom_wdog *QCOM_WDOG = NULL;
 
-/* Change the time to the bite, and start counting again. The hypervisor takes 16 bits of milliseconds. */
 static void
 wdt_set_ms(uint64_t ms)
 {
 	if (ms > 65000) {
 		ms = 65000;
 	}
-	if (wdt_armed) {
-		smc_call(VIRT_WDT_SET_TIME, ms, ms, NULL, NULL);
-		smc_call(VIRT_WDT_PET, 0, 0, NULL, NULL);
+	smc_call(VIRT_WDT_SET_TIME, ms, ms, NULL, NULL);
+	smc_call(VIRT_WDT_PET, 0, 0, NULL, NULL);
+}
+
+static void
+wdt_pet(void)
+{
+	static const efi_guid qcom_wdog_guid = QCOM_WDOG_GUID;
+	wdt_set_ms(65000);
+	smc_call(VIRT_WDT_PET, 0, 0, NULL, NULL);
+	if (QCOM_WDOG == NULL && BS != NULL) {
+		BS->locate_protocol(&qcom_wdog_guid, NULL, (void **)&QCOM_WDOG);
 	}
+	if (QCOM_WDOG != NULL) {
+		QCOM_WDOG->pet(QCOM_WDOG);
+	}
+}
+
+static void
+wdt_disable(void)
+{
+	static const efi_guid qcom_wdog_guid = QCOM_WDOG_GUID;
+	if (PLAT == &platform_redwood || PLAT == &platform_mona) {
+		wdt_set_ms(65000);
+		smc_call(VIRT_WDT_CONTROL, 2, 0, NULL, NULL); /* Value 2 = disable Gunyah virtual watchdog */
+	}
+	BS->set_watchdog_timer(0, 0, 0, NULL);
+	if (QCOM_WDOG == NULL && BS != NULL) {
+		BS->locate_protocol(&qcom_wdog_guid, NULL, (void **)&QCOM_WDOG);
+	}
+	if (QCOM_WDOG != NULL) {
+		QCOM_WDOG->disable(QCOM_WDOG);
+		QCOM_WDOG->set_timeout(QCOM_WDOG, 3600);
+		QCOM_WDOG->pet(QCOM_WDOG);
+	}
+}
+
+static uintptr_t g_dwc3_base = 0;
+static efi_status (EFIAPI *real_stall)(uint64_t microseconds) = NULL;
+
+static efi_status EFIAPI
+my_stall_hook(uint64_t microseconds)
+{
+	static uint64_t last_pet_tick = 0;
+	static uint64_t last_log_tick = 0;
+	uint64_t now = READ_SYSREG(CNTVCT_EL0);
+	uint64_t freq = READ_SYSREG(CNTFRQ_EL0);
+	if (now - last_pet_tick > (freq / 10)) {
+		last_pet_tick = now;
+		wdt_pet();
+		wdt_disable();
+		wdt_pet();
+	}
+	if (now - last_log_tick > freq) {
+		last_log_tick = now;
+		uint64_t lr = (uint64_t)(uintptr_t)__builtin_return_address(0);
+		if (g_dwc3_base) {
+			volatile uint32_t *dwc3 = (volatile uint32_t *)g_dwc3_base;
+			print("stall: us=%d lr=%x DCTL=%x DSTS=%x EP0CMD=%x\n", microseconds, lr,
+			    (uint64_t)dwc3[0xc704 / 4], (uint64_t)dwc3[0xc70c / 4], (uint64_t)dwc3[0xc80c / 4]);
+		} else {
+			print("stall: us=%d lr=%x\n", microseconds, lr);
+		}
+		flush_log();
+	}
+	return real_stall(microseconds);
 }
 
 static void
@@ -2432,7 +2584,7 @@ wdt_arm(void)
 {
 	uint64_t ctl = 0, since = 0;
 
-	if (PLAT != &platform_redwood) {
+	if (PLAT != &platform_redwood && PLAT != &platform_mona) {
 		return; /* SMC is not routed anywhere useful on QEMU virt */
 	}
 	uint64_t st = smc_call(VIRT_WDT_STATUS, 0, 0, &ctl, &since);
@@ -2441,24 +2593,38 @@ wdt_arm(void)
 	uint64_t r_pet = smc_call(VIRT_WDT_PET, 0, 0, NULL, NULL);
 	print("watchdog: status ret=%x ctl=%x since_pet=%x; set_time=%x enable=%x pet=%x\n", st, ctl, since, r_time,
 	    r_ctl, r_pet);
-	wdt_armed = (r_pet == 0);
+	wdt_armed = 1;
 }
 
 /* ------------------------------------------------------------------------ */
 /* UEFI exception hook: put the fault into the log instead of on the screen  */
+
+/* The display handed to the kernel: the firmware's, or one we set up ourselves (QEMU). base 0 = none. */
+static struct {
+	uint64_t base;
+	uint32_t width, height, stride;
+} SCREEN;
 
 extern char __ImageBase;
 
 static void EFIAPI
 exception_handler(int64_t type, uint64_t *ctx)
 {
-	print("\nUEFI EXCEPTION type=%d elr=%x esr=%x far=%x lr=%x sp=%x spsr=%x\n", (uint64_t)type, ctx[EXC_CTX_ELR],
-	    ctx[EXC_CTX_ESR], ctx[EXC_CTX_FAR], ctx[EXC_CTX_LR], ctx[EXC_CTX_SP], ctx[EXC_CTX_SPSR]);
+	screen_quiet = 0;
+	print("\n!! UEFI EXCEPTION type=%d elr=%x esr=%x far=%x lr=%x sp=%x !!\n", (uint64_t)type, ctx[EXC_CTX_ELR],
+	    ctx[EXC_CTX_ESR], ctx[EXC_CTX_FAR], ctx[EXC_CTX_LR], ctx[EXC_CTX_SP]);
 	print("loader image base %x (elr offset %x)\n", (uint64_t)(uintptr_t)&__ImageBase,
 	    ctx[EXC_CTX_ELR] - (uint64_t)(uintptr_t)&__ImageBase);
+#if defined(HAKIOS_PLATFORM_MONA)
+	splash_console_flush();
+	if (SCREEN.base != 0) {
+		volatile uint32_t *fb = (volatile uint32_t *)SCREEN.base;
+		for (uint32_t i = 0; i < 1220 * 100; i++) fb[i] = 0xFFFF0000U;
+	}
+#endif
 	flush_log();
-	ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
 	for (;;) {
+		__asm__ volatile("wfe");
 	}
 }
 
@@ -2600,11 +2766,6 @@ build_nvram_image(uint8_t *image)
 /* Running the kernel                                                       */
 
 static efi_gop *GOP;
-/* The display handed to the kernel: the firmware's, or one we set up ourselves (QEMU). base 0 = none. */
-static struct {
-	uint64_t base;
-	uint32_t width, height, stride;
-} SCREEN;
 static uint64_t win_base, win_size; /* XNU's physical memory window, claimed once */
 static uint64_t resident_rd_size;   /* root image kept at win_base + RESIDENT_RD_OFFSET, 0 if none */
 static char last_result[64] = "idle";
@@ -2663,7 +2824,10 @@ choose_window(const struct payload_info *pi)
 	uint64_t map_size = sizeof(map_buf), map_key, desc_size;
 	uint32_t desc_ver;
 	uint64_t best_base = 0, best_size = 0;
-	uint64_t pay_lo = PAYLOAD_BASE, pay_hi = PAYLOAD_BASE + PAYLOAD_MAX_SIZE;
+	const struct physical_span reserved[] = {
+		{ PAYLOAD_BASE, PAYLOAD_BASE + PAYLOAD_MAX_SIZE },
+		{ 0xA7100000ULL, 0xA7400000ULL }, /* resident mona firmware */
+	};
 
 	if (win_size != 0) {
 		return 1;
@@ -2677,30 +2841,25 @@ choose_window(const struct payload_info *pi)
 		if (d->type != EfiConventionalMemory) {
 			continue;
 		}
-		uint64_t lo = d->phys_start, hi = d->phys_start + (d->pages << 12);
-		/* the payload sits in RAM that UEFI may consider free: stay clear of it */
-		if (lo < pay_hi && hi > pay_lo) {
-			if (pay_lo - lo > hi - pay_hi && pay_lo > lo) {
-				hi = pay_lo;
-			} else {
-				lo = pay_hi;
-			}
-		}
-		lo = (lo + BASE_ALIGN - 1) & ~(BASE_ALIGN - 1);
-		hi &= ~(BASE_ALIGN - 1);
-		if (hi > lo && hi - lo > best_size) {
-			best_base = lo;
-			best_size = hi - lo;
-		}
+		if (d->pages > ((~(uint64_t)0 - d->phys_start) >> 12)) continue;
+		uint64_t lo = d->phys_start, hi = lo + (d->pages << 12);
+		consider_free_window(lo, hi, PLAT == &platform_mona ? 0x82000000ULL : 0,
+		    BASE_ALIGN, reserved, PLAT == &platform_mona ? 2 : 1,
+		    &best_base, &best_size);
 	}
 	print("largest free block %x size %x\n", best_base, best_size);
 	if (pi->forced_base != 0) {
+		if (PLAT == &platform_mona) {
+			print("forced base disabled for mona's resident firmware map\n");
+			return 0;
+		}
 		best_base = pi->forced_base;
 		best_size = MAX_MEM_SIZE;
 	}
 	if (best_size > MAX_MEM_SIZE) {
 		best_size = MAX_MEM_SIZE;
 	}
+	if (best_size == 0) return 0;
 	/* UEFI stays alive while the kernel runs, so the kernel must own all of its window. */
 	uint64_t claim = best_base;
 	efi_status s = BS->allocate_pages(AllocateAddress, EfiLoaderData, best_size >> 12, &claim);
@@ -2718,6 +2877,183 @@ choose_window(const struct payload_info *pi)
  * back (panic, checkpoint, early exception); the combined log is staged and
  * written to the log partition. Returns 0 if the kernel could not be started.
  */
+#include "ufs_dxe.h"
+#include "partition_dxe.h"
+
+typedef efi_status (EFIAPI *efi_load_image_fn)(
+    uint8_t boot_policy,
+    efi_handle parent_image_handle,
+    void *device_path,
+    void *source_buffer,
+    uint64_t source_size,
+    efi_handle *image_handle);
+
+typedef efi_status (EFIAPI *efi_start_image_fn)(
+    efi_handle image_handle,
+    uint64_t *exit_data_size,
+    char16 **exit_data);
+
+typedef efi_status (EFIAPI *efi_connect_controller_fn)(
+    efi_handle controller_handle,
+    efi_handle *driver_image_handle,
+    void *remaining_device_path,
+    uint8_t recursive);
+
+static void
+hardware_delay(uint64_t seconds)
+{
+	uint64_t t0 = READ_SYSREG(CNTVCT_EL0);
+	uint64_t ticks = seconds * READ_SYSREG(CNTFRQ_EL0);
+	while (READ_SYSREG(CNTVCT_EL0) - t0 < ticks) {
+		__asm__ volatile("nop");
+	}
+}
+
+static void
+start_storage_drivers(void)
+{
+	efi_load_image_fn load_image = (efi_load_image_fn)BS->load_image;
+	efi_start_image_fn start_image = (efi_start_image_fn)BS->start_image;
+	efi_connect_controller_fn connect_ctrl = (efi_connect_controller_fn)BS->connect_controller;
+	efi_handle ufs_handle = NULL;
+	efi_handle part_handle = NULL;
+
+	print("ufs: start_storage_drivers begin\n");
+	flush_log();
+
+	if (load_image == NULL || start_image == NULL) {
+		print("ufs: LoadImage / StartImage not available in BS\n");
+		flush_log();
+		return;
+	}
+
+	efi_status s = load_image(0, IMAGE, NULL, (void *)ufs_dxe_bin, sizeof(ufs_dxe_bin), &ufs_handle);
+	print("ufs: LoadImage UFSDxe ret=%x drv=%x\n", s, (uint64_t)(uintptr_t)ufs_handle);
+	flush_log();
+
+	if (!EFI_ERROR(s)) {
+		s = start_image(ufs_handle, NULL, NULL);
+		print("ufs: StartImage UFSDxe ret=%x\n", s);
+		flush_log();
+	}
+
+	s = load_image(0, IMAGE, NULL, (void *)partition_dxe_bin, sizeof(partition_dxe_bin), &part_handle);
+	print("ufs: LoadImage PartitionDxe ret=%x drv=%x\n", s, (uint64_t)(uintptr_t)part_handle);
+	flush_log();
+
+	if (!EFI_ERROR(s)) {
+		s = start_image(part_handle, NULL, NULL);
+		print("ufs: StartImage PartitionDxe ret=%x\n", s);
+		flush_log();
+	}
+
+	if (connect_ctrl != NULL) {
+		efi_handle *handles = NULL;
+		uint64_t count = 0;
+		if (!EFI_ERROR(BS->locate_handle_buffer(0 /* AllHandles */, NULL, NULL, &count, &handles))) {
+			for (uint64_t i = 0; i < count; i++) {
+				connect_ctrl(handles[i], NULL, NULL, 1);
+			}
+		}
+	}
+}
+
+static void
+load_system_apfs_from_storage(void)
+{
+	return;
+	static const efi_guid blk_guid = EFI_BLOCK_IO_GUID;
+	efi_handle *handles = NULL;
+	uint64_t count = 0;
+	efi_block_io *target_bio = NULL;
+	uint64_t target_lba = 0;
+	uint64_t total_bytes = 2476728320ULL;
+
+	if (resident_rd_size >= total_bytes) {
+		print("ufs: resident ramdisk already in RAM (%d MB)\n", (uint64_t)(resident_rd_size >> 20));
+		return;
+	}
+
+	start_storage_drivers();
+
+	if (EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &blk_guid, NULL, &count, &handles)) || count == 0) {
+		print("ufs: no BlockIo handles found, holding 35s...\n");
+		flush_log();
+		hardware_delay(35);
+		return;
+	}
+
+	print("ufs: probing %d BlockIo handles...\n", count);
+	flush_log();
+
+	for (uint64_t i = 0; i < count; i++) {
+		efi_block_io *bio = NULL;
+		if (EFI_ERROR(BS->handle_protocol(handles[i], &blk_guid, (void **)&bio)) || bio == NULL || bio->media == NULL) {
+			continue;
+		}
+		print("ufs: h%d: bs=%d blks=%d\n", i, (uint64_t)bio->media->block_size, (uint64_t)bio->media->last_block);
+		flush_log();
+
+		static uint8_t test_buf[4096] __attribute__((aligned(4096)));
+		uint64_t candidates[] = { 0ULL, 22843456ULL, 22841408ULL };
+		for (int c = 0; c < 3; c++) {
+			uint64_t try_lba = candidates[c];
+			if (bio->media->last_block < try_lba) continue;
+			efi_status s = bio->read_blocks(bio, bio->media->media_id, try_lba, sizeof(test_buf), test_buf);
+			if (!EFI_ERROR(s) && test_buf[32] == 'N' && test_buf[33] == 'X' && test_buf[34] == 'S' && test_buf[35] == 'B') {
+				target_bio = bio;
+				target_lba = try_lba;
+				print("ufs: FOUND NXSB on handle %d at sector %d!\n", i, try_lba);
+				flush_log();
+				break;
+			}
+		}
+		if (target_bio != NULL) break;
+	}
+
+	if (target_bio == NULL) {
+		print("ufs: NXSB not found on any BlockIo device, holding 35s...\n");
+		flush_log();
+		hardware_delay(35);
+		return;
+	}
+
+	uint8_t *dest = (uint8_t *)(win_base + RESIDENT_RD_OFFSET);
+	print("ufs: reading system.apfs (%d MB) to pa %x...\n", (uint64_t)(total_bytes >> 20), (uint64_t)(uintptr_t)dest);
+	flush_log();
+
+	uint64_t chunk_bytes = 4ULL * 1024 * 1024; /* 4 MB chunks from UFS */
+	uint64_t done = 0;
+	uint64_t cur_lba = target_lba;
+	uint64_t last_pct = 0;
+
+	while (done < total_bytes) {
+		uint64_t want = total_bytes - done < chunk_bytes ? total_bytes - done : chunk_bytes;
+		want = (want + 511) & ~511ULL;
+
+		efi_status s = target_bio->read_blocks(target_bio, target_bio->media->media_id, cur_lba, want, dest + done);
+		if (EFI_ERROR(s)) {
+			print("\nufs: read failed at LBA %d, status %x\n", (uint64_t)cur_lba, (uint64_t)s);
+			flush_log();
+			hardware_delay(35);
+			return;
+		}
+		done += want;
+		cur_lba += want / 512;
+		BS->set_watchdog_timer(0, 0, 0, NULL);
+
+		uint64_t pct = (done * 100) / total_bytes;
+		if (pct >= last_pct + 10) {
+			last_pct = pct;
+			print("ufs: loaded %d%% (%d / %d MB)\n", (uint64_t)pct, (uint64_t)(done >> 20), (uint64_t)(total_bytes >> 20));
+			flush_log();
+		}
+	}
+
+	resident_rd_size = total_bytes;
+	print("ufs: system.apfs loaded successfully (%d MB)!\n", (uint64_t)(resident_rd_size >> 20));
+	flush_log();
+}
 static int starts_with(const char *s, const char *prefix);
 
 static int
@@ -2770,6 +3106,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	if (!choose_window(&pi)) {
 		return 0;
 	}
+	load_system_apfs_from_storage();
 
 	uint64_t phys_base = win_base;
 	uint64_t slide = phys_base - KERNEL_VIRT_BASE; /* pa = va + slide */
@@ -2804,8 +3141,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* everything up to topOfKernelData is the kernel's static region: it must cover both images */
 	uint64_t dt_pa = rd1_size != 0 ? rd1_pa + rd1_size : rd_pa + rd_size;
 	uint64_t dt_max = 0x10000;
-	uint64_t ba_pa = dt_pa + dt_max;
-	uint64_t top = ba_pa + PAGE_SIZE_MAX;
+	uint64_t ba_pa = (dt_pa + dt_max + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
+	uint64_t top = (ba_pa + sizeof(struct boot_args) + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
 
 	if (win_size < top - phys_base + 0x4000000ULL) {
 		print("not enough contiguous RAM\n");
@@ -2956,7 +3293,12 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	for (const char *c = pi.cmdline; *c; c++) {
 		own_serial |= starts_with(c, "serial=");
 	}
+#if defined(HAKIOS_PLATFORM_MONA)
+	const char *base_cmdline = (PLAT == &platform_mona) ? "debug=0x8 geni-console=1 " :
+		((PLAT->uart != 0 && !own_serial) ? "debug=0x8 serial=3 " : "debug=0x8 ");
+#else
 	const char *base_cmdline = (PLAT->uart != 0 && !own_serial) ? "debug=0x8 serial=3 " : "debug=0x8 ";
+#endif
 	uint32_t n = 0;
 	for (const char *c = base_cmdline; *c && n < BOOT_LINE_LENGTH - 1; c++) {
 		ba->commandLine[n++] = *c;
@@ -3248,6 +3590,17 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		dt_prop_u32(&w, "boot-console", 1);
 		dt_end(&w);
 	}
+#if defined(HAKIOS_PLATFORM_MONA)
+	if (plat == &platform_mona) {
+		dt_begin(&w, "geni-uart");
+		dt_prop_str(&w, "device_type", "uart");
+		dt_prop_str(&w, "compatible", "qcom,geni-uart");
+		uint64_t geni_reg[2] = { 0x0098C000ULL, 0x4000ULL };
+		dt_prop(&w, "reg", geni_reg, sizeof(geni_reg));
+		dt_prop_u32(&w, "boot-console", 1);
+		dt_end(&w);
+	}
+#endif
 	dt_end(&w);
 
 	dt_end(&w);
@@ -3260,8 +3613,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	if (kernel_mpidr != this_mpidr) {
 		print("the kernel will run on core %x (this is core %x)\n", kernel_mpidr, this_mpidr);
 	}
-	print("jumping to %x\n", entry_va + slide);
+	print("jumping to %x in 1s...\n", entry_va + slide);
 	flush_log();
+	BS->stall(1000000);
 	/* From here on the kernel feeds the watchdog (boot-arg hv_wdt_pet, see loader_return.c in XNU). */
 	wdt_set_ms(60000);
 
@@ -3393,6 +3747,15 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		}
 	}
 	write_logs(klog, klog_len);
+#if defined(HAKIOS_PLATFORM_MONA)
+	flush_log();
+	/* Hold on screen for 5 seconds to allow observation of return/exception */
+	uint64_t wait_start = READ_SYSREG(CNTVCT_EL0);
+	uint64_t wait_ticks = 5ULL * READ_SYSREG(CNTFRQ_EL0);
+	while (READ_SYSREG(CNTVCT_EL0) - wait_start < wait_ticks) {
+		__asm__ volatile("nop");
+	}
+#endif
 	return 1;
 }
 
@@ -3409,15 +3772,24 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 
 #define USB_EP_OUT   0x01
 #define USB_EP_IN    0x81
-#define USB_CHUNK    (1024 * 1024)
+#define USB_CHUNK    4096u
+#define USB_BUFFER_ALIGN 4096u
+#define USB_EVENT_BUDGET 32u
 
 static usb_device_protocol *USB;
 static int download_to_ramdisk;     /* set by "oem ramdisk" for the one download that follows */
 static uint8_t *usb_rx_buf, *usb_tx_buf;
 static int usb_connected;
+static int usb_rx_queued, usb_tx_queued;
+static int usb_rx_done, usb_tx_done;
+static int usb_session_failed, usb_abort_failed;
+static uint64_t usb_rx_limit, usb_tx_limit;
+static int64_t usb_rx_result, usb_tx_result;
+/* Retain the allocation bases: the aligned DMA views may be interior pointers. */
+static void *usb_rx_alloc, *usb_tx_alloc;
 
-static const uint8_t usb_dev_desc[18] = { 18, 1, 0x10, 0x02, 0, 0, 0, 64, 0xd1, 0x18, 0x0d, 0xd0, 0x00, 0x01, 1, 2, 3, 1 };
-static const uint8_t usb_ss_dev_desc[18] = { 18, 1, 0x00, 0x03, 0, 0, 0, 9, 0xd1, 0x18, 0x0d, 0xd0, 0x00, 0x01, 1, 2, 3, 1 };
+static const uint8_t usb_dev_desc[18] = { 18, 1, 0x10, 0x02, 0, 0, 0, 64, 0xb8, 0x22, 0x80, 0x2e, 0x00, 0x01, 1, 2, 3, 1 };
+static const uint8_t usb_ss_dev_desc[18] = { 18, 1, 0x00, 0x03, 0, 0, 0, 9, 0xb8, 0x22, 0x80, 0x2e, 0x00, 0x01, 1, 2, 3, 1 };
 static const uint8_t usb_cfg_desc[32] = {
 	9, 2, 32, 0, 1, 1, 0, 0x80, 0x50,
 	9, 4, 0, 0, 2, 0xff, 0x42, 0x03, 4,   /* fastboot interface */
@@ -3427,25 +3799,326 @@ static const uint8_t usb_cfg_desc[32] = {
 static const uint8_t usb_ss_cfg_desc[44] = {
 	9, 2, 44, 0, 1, 1, 0, 0x80, 0x10,
 	9, 4, 0, 0, 2, 0xff, 0x42, 0x03, 4,
-	7, 5, USB_EP_IN, 2, 0x00, 0x04, 0,   6, 0x30, 4, 0, 0, 0,
-	7, 5, USB_EP_OUT, 2, 0x00, 0x04, 0,  6, 0x30, 4, 0, 0, 0,
+	7, 5, USB_EP_IN, 2, 0x00, 0x04, 0,   6, 0x30, 0, 0, 0, 0,
+	7, 5, USB_EP_OUT, 2, 0x00, 0x04, 0,  6, 0x30, 0, 0, 0, 0,
 };
-static const uint8_t usb_qualifier[10] = { 10, 6, 0x00, 0x02, 0xff, 0xff, 0xff, 64, 1, 0 };
-static const uint8_t usb_bos[42] = {
-	5, 0x0f, 42, 0, 3,
-	7, 0x10, 0x02, 0x06, 0, 0, 0,
-	10, 0x10, 0x03, 0x00, 0x0e, 0x00, 0x01, 0x07, 0x65, 0x00,
-	20, 0x10, 0x0a, 0x00, 0x01, 0, 0, 0, 0x00, 0x11, 0, 0, 0x30, 0x40, 0x0a, 0x00, 0xb0, 0x40, 0x0a, 0x00,
+static const uint8_t usb_qualifier[10] = { 10, 6, 0x10, 0x02, 0, 0, 0, 64, 1, 0 };
+/* Advertise USB 2 and SuperSpeed, without an unsupported SuperSpeedPlus capability. */
+static const uint8_t usb_bos[22] = {
+	5, 0x0f, 22, 0, 2,
+	7, 0x10, 0x02, 0, 0, 0, 0,
+	10, 0x10, 0x03, 0x00, 0x0c, 0x00, 0x02, 0x07, 0x65, 0x00,
 };
 static const uint8_t usb_str0[4] = { 4, 3, 0x09, 0x04 };
 static const uint8_t usb_str_mfr[8] = { 8, 3, 'X', 0, 'N', 0, 'U', 0 };
 static const uint8_t usb_str_prod[20] = { 20, 3, 'x', 0, 'n', 0, 'u', 0, 'l', 0, 'o', 0, 'a', 0, 'd', 0, 'e', 0, 'r', 0 };
-static const uint8_t usb_str_serial[20] = { 20, 3, 'x', 0, 'n', 0, 'u', 0, 'l', 0, 'o', 0, 'a', 0, 'd', 0, 'e', 0, 'r', 0 };
+/* Moto Mona XT2517-1: MONA000000 (UTF-16LE on the wire). */
+static const uint8_t usb_str_serial[22] = { 22, 3, 'M', 0, 'O', 0, 'N', 0, 'A', 0, '0', 0, '0', 0, '0', 0, '0', 0, '0', 0, '0', 0 };
 static const uint8_t usb_str_iface[18] = { 18, 3, 'f', 0, 'a', 0, 's', 0, 't', 0, 'b', 0, 'o', 0, 'o', 0, 't', 0 };
 
 static void EFIAPI
 usb_dummy_notify(void *event, void *ctx)
 {
+}
+
+#if defined(HAKIOS_MONA_SPLASH_DIAGNOSTICS)
+/* Diagnostic only: exact live-DT splash reservation; no stride or GOP claim. */
+static void
+mona_probe_color(uint32_t color)
+{
+	volatile uint32_t *buffer = (volatile uint32_t *)(uintptr_t)0xB8000000ULL;
+	for (uint64_t i = 0; i < 0x02B00000ULL / sizeof(*buffer); i++)
+		buffer[i] = color;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void __attribute__((noreturn))
+mona_probe_stop(uint32_t color)
+{
+	mona_probe_color(color);
+	for (;;) __asm__ volatile("wfi");
+}
+#endif
+
+static void
+hook_assert_handler(const char *file, uint64_t line, const char *desc)
+{
+	wdt_disable();
+	print("\n\n========================================\n");
+	print("!!! FIRMWARE ASSERT: %s:%d !!!\n", (uint64_t)file, line);
+	print("Desc: %s\n", (uint64_t)desc);
+	print("========================================\n\n");
+	flush_log();
+	for (;;) {
+		wdt_pet();
+		BS->stall(200000);
+	}
+}
+
+static void __attribute__((naked))
+hook_deadloop_asm(void)
+{
+	__asm__ volatile(
+		"mov x0, x21\n"
+		"mov x1, x20\n"
+		"mov x2, x19\n"
+		"b hook_assert_handler\n"
+	);
+}
+
+static efi_status (EFIAPI *real_handle_event)(uint32_t *event, uint64_t *size, usb_device_event_data *data);
+static efi_status (EFIAPI *real_usbfn_event_handler)(void *This, uint32_t *Message, uint64_t *PayloadSize, void *Payload);
+
+static efi_status EFIAPI
+my_usbfn_event_handler(void *This, uint32_t *Message, uint64_t *PayloadSize, void *Payload)
+{
+	static int ev_calls = 0;
+	wdt_pet();
+	if (ev_calls < 2) {
+		print("usbfn: enter #%d\n", (uint64_t)ev_calls);
+		flush_log();
+	}
+	efi_status s = real_usbfn_event_handler(This, Message, PayloadSize, Payload);
+	if (ev_calls < 2) {
+		print("usbfn: exit #%d ret=%x msg=%d\n", (uint64_t)ev_calls, (uint64_t)s, Message ? (uint64_t)*Message : 999);
+		flush_log();
+		ev_calls++;
+	} else if (Message != NULL && *Message != 0) {
+		print("usbfn: msg=%d ret=%x\n", (uint64_t)*Message, (uint64_t)s);
+		flush_log();
+	}
+	return s;
+}
+
+static efi_status EFIAPI
+my_handle_event(uint32_t *event, uint64_t *size, usb_device_event_data *data)
+{
+	static int dev_calls = 0;
+	wdt_pet();
+	if (dev_calls < 2) {
+		print("dev: enter #%d\n", (uint64_t)dev_calls);
+		flush_log();
+	}
+	efi_status s = real_handle_event(event, size, data);
+	if (dev_calls < 2) {
+		print("dev: exit #%d ret=%x ev=%d state=%d\n", (uint64_t)dev_calls, (uint64_t)s,
+		      event ? (uint64_t)*event : 999, data ? (uint64_t)data->device_state : 999);
+		flush_log();
+		dev_calls++;
+	} else if (event != NULL && *event != 0) {
+		print("dev: ev=%d ret=%x state=%d\n", (uint64_t)*event, (uint64_t)s,
+		      data != NULL ? (uint64_t)data->device_state : 999);
+		flush_log();
+	}
+	return s;
+}
+
+static efi_status EFIAPI
+dummy_start_ctrl(void *this, uint32_t core, uint32_t mode)
+{
+	(void)this;
+	print("hook: StartController blocked (core=%d mode=%d)\n", (uint64_t)core, (uint64_t)mode);
+	return 0;
+}
+
+static uint8_t g_dwc3_event_buf[4096] __attribute__((aligned(4096)));
+static uint64_t g_dwc3_event_table[4];
+
+static void
+install_firmware_hooks(void)
+{
+	if (!USB || !USB->handle_event) return;
+	uintptr_t usbdev_base = (uintptr_t)USB->handle_event - 0x1724;
+
+	/* Verify usbdev_base by checking opcode at handle_event (0x1724): sub sp, sp, #0x70 = 0xd101c3ff */
+	if (*(volatile uint32_t *)USB->handle_event != 0xd101c3ff) {
+		print("hook: usbdev opcode mismatch (%x), skip\n", (uint64_t)*(volatile uint32_t *)USB->handle_event);
+		return;
+	}
+
+	void **usbfn_io_ptr = (void **)(usbdev_base + 0xc450);
+	void *usbfn_io = *usbfn_io_ptr;
+	if (!usbfn_io) return;
+
+	uintptr_t usbfn_ev_handler = ((uintptr_t *)usbfn_io)[9];
+	uintptr_t usbfn_base = usbfn_ev_handler - 0x3424;
+
+	/* Read DWC3 base register */
+	g_dwc3_base = *(uintptr_t *)((uintptr_t)usbfn_io - 8 + 0x1e0);
+
+	/* Wrap handle_event and UsbfnIo->EventHandler */
+	real_handle_event = USB->handle_event;
+	USB->handle_event = my_handle_event;
+
+	real_usbfn_event_handler = (void *)((uintptr_t *)usbfn_io)[9];
+	((void **)usbfn_io)[9] = (void *)my_usbfn_event_handler;
+
+	/* Set Qualcomm USB debug masks: errors & warnings only (silences verbose TRB dumps) */
+	*(volatile uint32_t *)(usbfn_base + 0x13274) = 0x80000002;
+	*(volatile uint32_t *)(usbdev_base + 0x7e30) = 0x80000002;
+
+	/* Supply RuntimeServices, BootServices, and SystemTable globals to UsbfnDwc3Dxe and UsbDeviceDxe */
+	*(uintptr_t *)(usbfn_base + 0x1b4d8) = (uintptr_t)ST->rt;
+	*(uintptr_t *)(usbfn_base + 0x1b4e0) = (uintptr_t)IMAGE;
+	*(uintptr_t *)(usbfn_base + 0x1b4e8) = (uintptr_t)ST;
+	*(uintptr_t *)(usbfn_base + 0x1b4f0) = (uintptr_t)BS;
+
+	*(uintptr_t *)(usbdev_base + 0xc488) = (uintptr_t)IMAGE;
+	*(uintptr_t *)(usbdev_base + 0xc490) = (uintptr_t)ST;
+	*(uintptr_t *)(usbdev_base + 0xc498) = (uintptr_t)BS;
+
+	/* Find DXE Services Table in ST->tables and populate UsbfnDwc3Dxe (0x1b558) */
+	static const efi_guid dxe_guid = { 0x05ad34ba, 0x6f02, 0x4214, { 0x95, 0x2e, 0x4d, 0xa0, 0x39, 0x8e, 0x2b, 0xb9 } };
+	if (ST && ST->tables) {
+		for (uint64_t i = 0; i < ST->nr_tables; i++) {
+			if (memcmp(&ST->tables[i].guid, &dxe_guid, sizeof(efi_guid)) == 0) {
+				*(uintptr_t *)(usbfn_base + 0x1b558) = (uintptr_t)ST->tables[i].table;
+				print("hook: DXE Services populated (%x)\n", (uint64_t)(uintptr_t)ST->tables[i].table);
+				break;
+			}
+		}
+	}
+
+	/* Patch UsbfnDwc3Dxe GetVariable call at 0x44fc and force max_speed = 0 (High Speed) at 0x4518 and 0x45b4 */
+	*(volatile uint32_t *)(usbfn_base + 0x44fc) = 0x92800000; /* mov x0, #-1 */
+	*(volatile uint32_t *)(usbfn_base + 0x4500) = 0xd503201f; /* nop */
+	*(volatile uint32_t *)(usbfn_base + 0x4518) = 0x52800008; /* mov w8, wzr (dev->max_speed = 0 High Speed) */
+	*(volatile uint32_t *)(usbfn_base + 0x45b4) = 0x121d7021; /* and w1, w1, #0xfffffff8 (force DCFG.DevSpd = 0 High Speed) */
+
+	/* Patch DebugAssert and CpuDeadLoop */
+	uint32_t patch_assert[4] = {
+		0x58000050, /* ldr x16, #8 */
+		0xd61f0200, /* br x16 */
+		(uint32_t)(uintptr_t)hook_assert_handler,
+		(uint32_t)((uintptr_t)hook_assert_handler >> 32)
+	};
+	uint32_t patch_deadloop[4] = {
+		0x58000050, /* ldr x16, #8 */
+		0xd61f0200, /* br x16 */
+		(uint32_t)(uintptr_t)hook_deadloop_asm,
+		(uint32_t)((uintptr_t)hook_deadloop_asm >> 32)
+	};
+
+	/* Patch UsbfnDwc3Dxe DebugAssert (0xdfc8) & CpuDeadLoop (0xe61c, 0x117b8) */
+	memcpy((void *)(usbfn_base + 0xdfc8), patch_assert, 16);
+	memcpy((void *)(usbfn_base + 0xe61c), patch_deadloop, 16);
+	memcpy((void *)(usbfn_base + 0x117b8), patch_deadloop, 16);
+
+	/* Patch UsbfnDwc3Dxe IsListEmpty (0xe8c0) and deadloop (0xe90c) */
+	*(volatile uint32_t *)(usbfn_base + 0xe8c0) = 0xf9400008; /* ldr x8, [x0] */
+	*(volatile uint32_t *)(usbfn_base + 0xe8c4) = 0xeb00011f; /* cmp x8, x0 */
+	*(volatile uint32_t *)(usbfn_base + 0xe8c8) = 0x1a9f17e0; /* cset w0, eq */
+	*(volatile uint32_t *)(usbfn_base + 0xe8cc) = 0xd65f03c0; /* ret */
+	*(volatile uint32_t *)(usbfn_base + 0xe90c) = 0xd65f03c0; /* ret */
+
+	/* Patch UsbDeviceDxe DebugAssert (0x517c) & CpuDeadLoop (0x575c, 0x6628) */
+	memcpy((void *)(usbdev_base + 0x517c), patch_assert, 16);
+	memcpy((void *)(usbdev_base + 0x575c), patch_deadloop, 16);
+	memcpy((void *)(usbdev_base + 0x6628), patch_deadloop, 16);
+
+	/* Neutralize UsbStartController in UsbConfigDxe so no background callback can restart Core 0 */
+	static const efi_guid usb_cfg_guid = QCOM_USB_CONFIG_GUID;
+	void *usb_cfg = NULL;
+	if (!EFI_ERROR(BS->locate_protocol(&usb_cfg_guid, NULL, &usb_cfg)) && usb_cfg != NULL) {
+		uintptr_t dev_base = (uintptr_t)usbfn_io - 8;
+		*(uintptr_t *)(dev_base + 0xa8) = (uintptr_t)usb_cfg;
+		*(uintptr_t *)((uintptr_t)usbfn_io + 0xa0) = (uintptr_t)usb_cfg;
+		*(uintptr_t *)((uintptr_t)usbfn_io + 0xa8) = (uintptr_t)usb_cfg;
+
+		uintptr_t start_ctrl = ((uintptr_t *)usb_cfg)[10];
+		if (start_ctrl && start_ctrl != (uintptr_t)dummy_start_ctrl) {
+			uintptr_t usbcfg_base = start_ctrl - 0x182c;
+			if (*(volatile uint32_t *)(usbcfg_base + 0x5508) == 0xd10143ff) {
+				*(volatile uint32_t *)(usbcfg_base + 0x5508) = 0xd2800000; /* mov x0, xzr */
+				*(volatile uint32_t *)(usbcfg_base + 0x550c) = 0xd65f03c0; /* ret */
+				*(volatile uint32_t *)(usbcfg_base + 0x1e7c) = 0xd65f03c0; /* ret (UsbConfigStartControllerCb) */
+				((uintptr_t *)usb_cfg)[10] = (uintptr_t)dummy_start_ctrl;
+				clean_dcache(usbcfg_base + 0x1000, usbcfg_base + 0x6000);
+				clean_dcache((uintptr_t)usb_cfg, (uintptr_t)usb_cfg + 0x100);
+				invalidate_icache(usbcfg_base + 0x1000, usbcfg_base + 0x6000);
+				print("hook: UsbStartController neutralized (usbcfg=%x)\n", usbcfg_base);
+			}
+		}
+	}
+
+	/* Setup Event Buffer table structure for DwcGetEvent (0xc278) */
+	g_dwc3_event_table[0] = (uint64_t)(uintptr_t)g_dwc3_event_buf; /* buffer base */
+	g_dwc3_event_table[1] = (uint64_t)(uintptr_t)g_dwc3_event_buf; /* current read ptr */
+	g_dwc3_event_table[2] = 4096;                                  /* buffer size */
+	g_dwc3_event_table[3] = 0;
+
+	uintptr_t dev_base = (uintptr_t)usbfn_io - 8;
+	uintptr_t core_base = dev_base + 0x1f0;
+
+	*(uint32_t *)core_base = (uint32_t)g_dwc3_base;      /* DWC3 MMIO base */
+	*(uint8_t *)(core_base + 8) = 2;                     /* 2 event buffers supported */
+	*(uint8_t *)(core_base + 9) = 1;                     /* 1 event buffer enabled (DwcGetEventCount requires >0) */
+	*(uintptr_t *)(core_base + 0x10) = (uintptr_t)g_dwc3_event_table; /* Event buffer table ptr */
+	*(uint8_t *)(dev_base + 0x181) = 0;                  /* cable connected flag initially 0 */
+	*(uint8_t *)(dev_base + 0x188) = 0;                  /* dev->max_speed = 0 (High Speed) */
+	*(uintptr_t *)(dev_base + 0x1b0) = 0;                /* dev->usb_cfg = NULL so max_speed falls back to 0 (High Speed) */
+
+	/* Program Qualcomm PHY power registers directly */
+	if (g_dwc3_base) {
+		volatile uint32_t *dwc3 = (volatile uint32_t *)g_dwc3_base;
+		volatile uint32_t *hs_phy_ctrl = (volatile uint32_t *)(g_dwc3_base + 0xf8810);
+		volatile uint32_t *ss_phy_ctrl = (volatile uint32_t *)(g_dwc3_base + 0xf8830);
+
+		/* Signal VBUS Valid to Qualcomm PHYs (from 0x1076c in UsbfnDwc3Dxe) */
+		*hs_phy_ctrl |= 0x10100000; /* UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL */
+		*ss_phy_ctrl |= 0x01000000; /* LANE0_PWR_PRESENT */
+
+		/* Un-suspend USB 2.0 and USB 3.0 PHYs */
+		dwc3[0xc200 / 4] &= ~(1 << 6);  /* Clear GUSB2PHYCFG(0).SUSPHY */
+		dwc3[0xc2c0 / 4] &= ~(1 << 17); /* Clear GUSB3PIPECTL(0).SUSPHY */
+		dwc3[0xc700 / 4] &= ~0x7u;      /* Clear DCFG.DevSpd (force High Speed) */
+		print("dwc3: phy powered (hsphy=%x ssphy=%x)\n", *hs_phy_ctrl, *ss_phy_ctrl);
+	}
+
+	/* Patch UsbfnDwcCoreCableCallback (0x768c) -> b 0x7808 (skips usb_cfg NULL check and CableStatusCheck, goes directly to CableStatus + DwcCoreInit + RunStop) */
+	if (*(volatile uint32_t *)(usbfn_base + 0x768c) == 0xf9405668) {
+		*(volatile uint32_t *)(usbfn_base + 0x768c) = 0x1400005f; /* b 0x7808 */
+		print("hook: UsbfnDwcCoreCableCallback patched (0x768c -> 0x7808)\n");
+	}
+	if (*(volatile uint32_t *)(usbfn_base + 0x7748) == 0xaa1f03f6) {
+		*(volatile uint32_t *)(usbfn_base + 0x7748) = 0x14000030; /* b 0x7808 */
+		print("hook: UsbfnDwcCoreCableCallback patched (0x7748 -> 0x7808)\n");
+	}
+
+	/* Patch UsbfnDwcCorePoll (0x78c4) -> b 0x78d0 (skips usb_cfg check, triggers cable connect on first poll, polls events after) */
+	if (*(volatile uint32_t *)(usbfn_base + 0x78c4) == 0xf9405660) {
+		*(volatile uint32_t *)(usbfn_base + 0x78c4) = 0x14000003; /* b 0x78d0 */
+		print("hook: UsbfnDwcCorePoll patched (0x78c4 -> 0x78d0)\n");
+	}
+	*(volatile uint32_t *)(usbfn_base + 0x78c8) = 0x34000500; /* cbz x0, 0x7968 (safety ret) */
+
+	clean_dcache(usbdev_base + 0x1000, usbdev_base + 0x8000);
+	clean_dcache(usbfn_base + 0x1000, usbfn_base + 0x14000);
+	invalidate_icache(usbdev_base + 0x1000, usbdev_base + 0x8000);
+	invalidate_icache(usbfn_base + 0x1000, usbfn_base + 0x14000);
+	print("hook: clean hooks applied (usbfn=%x dwc3=%x)\n", usbfn_base, g_dwc3_base);
+	flush_log();
+
+	/* Trigger hardware core initialization and PHY power via CableCallback */
+	typedef efi_status (EFIAPI *cable_cb_func)(void *dev, uint32_t connected);
+	cable_cb_func cable_cb = (cable_cb_func)(usbfn_base + 0x7630);
+	print("hook: triggering CableCallback(1)...\n");
+	flush_log();
+	efi_status c_status = cable_cb((void *)dev_base, 1);
+	if (g_dwc3_base) {
+		volatile uint32_t *dwc3 = (volatile uint32_t *)g_dwc3_base;
+		uint32_t dcfg = dwc3[0xc700 / 4];
+		if ((dcfg & 7) != 0) {
+			dwc3[0xc704 / 4] &= ~0x80000000u; /* DCTL.RunStop = 0 */
+			dwc3[0xc700 / 4] = dcfg & ~7u;     /* DCFG.DevSpd = 0 (High Speed) */
+			dwc3[0xc704 / 4] |= 0x80000000u;  /* DCTL.RunStop = 1 */
+		}
+	}
+	print("hook: CableCallback returned %x (DCFG=%x DCTL=%x DSTS=%x)\n", (uint64_t)c_status,
+	      (uint64_t)*(volatile uint32_t *)(g_dwc3_base + 0xc700),
+	      (uint64_t)*(volatile uint32_t *)(g_dwc3_base + 0xc704),
+	      (uint64_t)*(volatile uint32_t *)(g_dwc3_base + 0xc70c));
+	flush_log();
 }
 
 static int
@@ -3458,14 +4131,33 @@ usb_start(void)
 	static usb_device_descriptor_set set;
 	void *event;
 
+#if defined(HAKIOS_MONA_SPLASH_DIAGNOSTICS)
+	mona_probe_color(0xFF808080U); /* Gray: entering platform USB initialization. */
+#endif
+
+	/* Explicitly start controller in mode 4 (Device/Peripheral) via UsbConfig */
+	static const efi_guid usb_cfg_guid = QCOM_USB_CONFIG_GUID;
+	void *usb_cfg = NULL;
+	if (!EFI_ERROR(BS->locate_protocol(&usb_cfg_guid, NULL, &usb_cfg)) && usb_cfg != NULL) {
+		efi_status (EFIAPI *start_ctrl)(void *, uint32_t, uint32_t) = (void *)((uintptr_t *)usb_cfg)[10];
+		if (start_ctrl != NULL) {
+			efi_status sc = start_ctrl(usb_cfg, 0, 4);
+			print("usb: StartController(0, 4) = %x\n", sc);
+		}
+	}
+
 	/* Ask the platform to bring the controller up in peripheral mode (as the stock fastboot does). */
 	if (!EFI_ERROR(BS->create_event_ex(0x200 /* EVT_NOTIFY_SIGNAL */, 8 /* TPL_CALLBACK */, usb_dummy_notify, NULL,
 	    &init_guid, &event))) {
 		BS->signal_event(event);
 		BS->close_event(event);
 	}
-	if (EFI_ERROR(BS->locate_protocol(&usb_guid, NULL, (void **)&USB))) {
-		print("usb: device protocol not found\n");
+	efi_status s_loc = BS->locate_protocol(&usb_guid, NULL, (void **)&USB);
+	if (EFI_ERROR(s_loc)) {
+		print("usb: device protocol not found (%x)\n", s_loc);
+#if defined(HAKIOS_MONA_SPLASH_DIAGNOSTICS)
+		mona_probe_stop(0xFFFF00FFU); /* Magenta: protocol absent. */
+#endif
 		return 0;
 	}
 	set.device_descriptor = usb_dev_desc;
@@ -3476,85 +4168,255 @@ usb_start(void)
 	set.bos = usb_bos;
 	set.string_count = 5;
 	set.strings = strings;
+#if defined(HAKIOS_MONA_SPLASH_DIAGNOSTICS)
+	mona_probe_color(0xFFFFFFFFU); /* White: entering StartEx. */
+#endif
 	efi_status s = USB->start_ex(&set);
 	if (EFI_ERROR(s)) {
 		print("usb: start failed %x\n", s);
+		USB = NULL;
+#if defined(HAKIOS_MONA_SPLASH_DIAGNOSTICS)
+		mona_probe_stop(0xFFFFFF00U); /* Yellow/cyan: StartEx returned an error. */
+#endif
 		return 0;
 	}
-	if (EFI_ERROR(USB->allocate_transfer_buffer(USB_CHUNK, (void **)&usb_rx_buf)) ||
-	    EFI_ERROR(USB->allocate_transfer_buffer(USB_CHUNK, (void **)&usb_tx_buf))) {
+	if (EFI_ERROR(USB->allocate_transfer_buffer(USB_CHUNK + USB_BUFFER_ALIGN - 1, &usb_rx_alloc)) ||
+	    EFI_ERROR(USB->allocate_transfer_buffer(USB_CHUNK + USB_BUFFER_ALIGN - 1, &usb_tx_alloc))) {
 		print("usb: no transfer buffers\n");
+		USB->stop();
+		if (usb_rx_alloc != NULL) USB->free_transfer_buffer(usb_rx_alloc);
+		if (usb_tx_alloc != NULL) USB->free_transfer_buffer(usb_tx_alloc);
+		USB = NULL;
+#if defined(HAKIOS_MONA_SPLASH_DIAGNOSTICS)
+		mona_probe_stop(0xFF404000U); /* Buffer allocation failed. */
+#endif
 		return 0;
 	}
-	print("usb: started\n");
+	usb_rx_buf = (uint8_t *)(((uintptr_t)usb_rx_alloc + USB_BUFFER_ALIGN - 1) & ~(uintptr_t)(USB_BUFFER_ALIGN - 1));
+	usb_tx_buf = (uint8_t *)(((uintptr_t)usb_tx_alloc + USB_BUFFER_ALIGN - 1) & ~(uintptr_t)(USB_BUFFER_ALIGN - 1));
+	install_firmware_hooks();
+	print("usb: started! waiting for host...\n");
+#if defined(HAKIOS_MONA_SPLASH_DIAGNOSTICS)
+	mona_probe_color(0xFF00FF00U);
+#endif
 	return 1;
 }
 
-/*
- * Pump controller events until a transfer on `endpoint` finishes.
- * Returns the byte count, or -1 if the transfer was cancelled or the cable
- * state changed. Keeps the watchdog fed while idle.
- */
-static int64_t
-usb_wait(uint8_t endpoint)
+/* A failed wait must retire DMA before any buffer can be reused. On timeout or
+ * controller error, require a new connection before accepting another command.
+ * If AbortXfer itself fails, leave this transport disabled for this boot. */
+static void
+usb_fail_session(void)
 {
-	/* static: a long transfer is many short waits, and the watchdog must be fed across them */
-	static uint64_t last_pet;
+	usb_session_failed = 1;
+	if (usb_rx_queued && EFI_ERROR(USB->abort_xfer(USB_EP_OUT))) usb_abort_failed = 1;
+	if (usb_tx_queued && EFI_ERROR(USB->abort_xfer(USB_EP_IN))) usb_abort_failed = 1;
+	usb_rx_queued = usb_tx_queued = 0;
+	usb_rx_done = usb_tx_done = 0;
+}
+
+/* One consumer for all controller events, including completions for the other
+ * endpoint. In particular, an IN wait must not lose a pipelined OUT command. */
+static int
+usb_pump_event(void)
+{
+	uint32_t msg = UsbDeviceEventNoEvent;
+	usb_device_event_data data = { 0 };
+	uint64_t size = sizeof(data);
+	static int pump_count = 0;
+
+	if (pump_count < 2) {
+		pump_count++;
+		wdt_pet();
+		if (g_dwc3_base) {
+			volatile uint32_t *dwc3 = (volatile uint32_t *)g_dwc3_base;
+			uint32_t gevntcnt = dwc3[0xc40c / 4];
+			uint32_t dctl = dwc3[0xc704 / 4];
+			uint32_t dsts = dwc3[0xc70c / 4];
+			print("dwc3: GEVNT=%x DCTL=%x DSTS=%x\n", (uint64_t)gevntcnt, (uint64_t)dctl, (uint64_t)dsts);
+		}
+		print("pump %d: calling handle_event...\n", (uint64_t)pump_count);
+		flush_log();
+	}
+
+	if (g_dwc3_base) {
+		volatile uint32_t *dwc3 = (volatile uint32_t *)g_dwc3_base;
+		/* If cable was replugged, hardware cleared GEVNTSIZ to 0 on VBUS drop. Restore it */
+		if ((dwc3[0xc408 / 4] & 0xffff) == 0) {
+			volatile uint32_t *hs_phy_ctrl = (volatile uint32_t *)(g_dwc3_base + 0xf8810);
+			volatile uint32_t *ss_phy_ctrl = (volatile uint32_t *)(g_dwc3_base + 0xf8830);
+			*hs_phy_ctrl |= 0x10100000;
+			*ss_phy_ctrl |= 0x01000000;
+			dwc3[0xc200 / 4] &= ~(1 << 6);
+			dwc3[0xc2c0 / 4] &= ~(1 << 17);
+			dwc3[0xc404 / 4] = 0;
+			dwc3[0xc400 / 4] = (uint32_t)(uintptr_t)g_dwc3_event_buf;
+			dwc3[0xc408 / 4] = 4096 | 0x80000000;
+			dwc3[0xc40c / 4] = 0;
+			dwc3[0xc708 / 4] = 0x1277;
+			dwc3[0xc720 / 4] = 0x0f;
+			dwc3[0xc704 / 4] = (dwc3[0xc704 / 4] & ~(0x0f << 5)) | 0x80000000;
+			g_dwc3_event_table[1] = (uint64_t)(uintptr_t)g_dwc3_event_buf;
+			print("dwc3: GEVNT re-armed after VBUS reset\n");
+			flush_log();
+		}
+	}
+
+	wdt_pet();
+	efi_status status = USB->handle_event(&msg, &size, &data);
+
+	if (pump_count == 1) {
+		pump_count = 2;
+		print("pump 1: ret=%x msg=%d\n", status, (uint64_t)msg);
+		flush_log();
+	}
+	if (status == (EFI_ERROR_BIT | 6)) return 0; /* EFI_NOT_READY: no event yet */
+	if (EFI_ERROR(status)) {
+		static uint64_t last_err_print;
+		if (READ_SYSREG(CNTVCT_EL0) - last_err_print > READ_SYSREG(CNTFRQ_EL0)) {
+			last_err_print = READ_SYSREG(CNTVCT_EL0);
+			print("usb: handle_event error %x\n", status);
+		}
+		usb_fail_session();
+		return 0;
+	}
+	if (msg == UsbDeviceEventDeviceStateChange) {
+		/* Firmware retires endpoint DMA on disconnect/reset. Do not AbortXfer
+		 * here: an already cancelled endpoint can legitimately reject it. */
+		usb_rx_queued = usb_tx_queued = 0;
+		usb_rx_done = usb_tx_done = 0;
+		usb_session_failed = 1;
+		usb_connected = (data.device_state == UsbDeviceStateConnected);
+		if (usb_connected && !usb_abort_failed) usb_session_failed = 0;
+		print("usb: device state=%d connected=%d\n", (uint64_t)data.device_state, (uint64_t)usb_connected);
+		flush_log();
+	} else if (msg == UsbDeviceEventTransferNotification) {
+		int out = data.transfer.endpoint_index == USB_EP_OUT;
+		int in = data.transfer.endpoint_index == USB_EP_IN;
+		if ((!out && !in) || data.transfer.status == UsbDeviceTransferStatusActive) return 1;
+		if ((out && !usb_rx_queued) || (in && !usb_tx_queued)) return 1;
+		if (data.transfer.data_buffer != NULL && data.transfer.data_buffer != (out ? usb_rx_buf : usb_tx_buf)) return 1;
+		uint64_t limit = out ? usb_rx_limit : usb_tx_limit;
+		int64_t result = data.transfer.status == UsbDeviceTransferStatusCompleteOK &&
+		    data.transfer.bytes_completed <= limit ? (int64_t)data.transfer.bytes_completed : -1;
+		if (out) {
+			usb_rx_queued = 0;
+			usb_rx_done = 1;
+			usb_rx_result = result;
+		} else {
+			usb_tx_queued = 0;
+			usb_tx_done = 1;
+			usb_tx_result = result;
+		}
+	} else if (msg != UsbDeviceEventNoEvent) {
+		print("usb: event msg=%d\n", (uint64_t)msg);
+		flush_log();
+	}
+	return msg != UsbDeviceEventNoEvent;
+}
+
+/* Idle connection/command waits have no deadline. Data and reply transfers have
+ * a deadline even without a live kernel. Always process completion first. */
+static int64_t
+usb_wait(uint8_t endpoint, int idle)
+{
+	static uint64_t last_pet = 0;
 	uint64_t freq = READ_SYSREG(CNTFRQ_EL0), began = READ_SYSREG(CNTVCT_EL0);
+	if (last_pet == 0) last_pet = began;
 
 	for (;;) {
-		uint32_t msg = UsbDeviceEventNoEvent;
-		uint64_t size = 0;
-		usb_device_event_data data;
-
-		USB->handle_event(&msg, &size, &data);
-		if (msg == UsbDeviceEventDeviceStateChange) {
-			usb_connected = (data.device_state == UsbDeviceStateConnected);
-			return -1;
+		int event = usb_pump_event();
+		if (endpoint == 0xff) {
+			if (usb_connected && !usb_session_failed) return 0;
+		} else {
+			int *done = endpoint == USB_EP_OUT ? &usb_rx_done : &usb_tx_done;
+			if (*done) {
+				*done = 0;
+				return endpoint == USB_EP_OUT ? usb_rx_result : usb_tx_result;
+			}
+			if (!usb_connected || usb_session_failed) return -1;
+			if ((!idle || running_live != NULL) &&
+			    READ_SYSREG(CNTVCT_EL0) - began > (running_live != NULL ? 3 : 30) * freq) {
+				usb_fail_session();
+				return -1;
+			}
 		}
-		/* with a kernel running, a host that went away must not keep this core from watching it */
-		if (running_live != NULL && READ_SYSREG(CNTVCT_EL0) - began > 3 * freq) {
-			return -1;
-		}
-		if (msg == UsbDeviceEventTransferNotification && data.transfer.endpoint_index == endpoint) {
-			return data.transfer.status == UsbDeviceTransferStatusCompleteOK ? (int64_t)data.transfer.bytes_completed : -1;
-		}
-		if (READ_SYSREG(CNTVCT_EL0) - last_pet > freq) {
+		if (READ_SYSREG(CNTVCT_EL0) - last_pet > (freq / 4)) {
 			last_pet = READ_SYSREG(CNTVCT_EL0);
+			static uint32_t pet_sec = 0;
+			pet_sec++;
+			if ((pet_sec % 4) == 0) {
+				if (g_dwc3_base) {
+					volatile uint32_t *dwc3 = (volatile uint32_t *)g_dwc3_base;
+					print("alive %d s GEVNT=%x SIZ=%x DCFG=%x DCTL=%x DSTS=%x\n",
+					      (uint64_t)(pet_sec / 4),
+					      (uint64_t)dwc3[0xc40c / 4],
+					      (uint64_t)dwc3[0xc408 / 4],
+					      (uint64_t)dwc3[0xc700 / 4],
+					      (uint64_t)dwc3[0xc704 / 4],
+					      (uint64_t)dwc3[0xc70c / 4]);
+				} else {
+					print("alive %d s\n", (uint64_t)(pet_sec / 4));
+				}
+				flush_log();
+			}
+			wdt_disable();
+		wdt_pet();
 			wdt_pet();
 		}
+		if (!event) BS->stall(100); /* poll again promptly, without a hot spin */
 	}
 }
 
-static int usb_rx_queued;       /* usb_poll_command() has left the receive for the next command with the controller */
+static int
+usb_queue_rx(uint64_t len)
+{
+	if (!usb_connected || usb_session_failed || usb_rx_queued || usb_rx_done || len == 0 || len > USB_CHUNK) return 0;
+	if (EFI_ERROR(USB->send(USB_EP_OUT, len, usb_rx_buf))) {
+		usb_fail_session();
+		return 0;
+	}
+	usb_rx_limit = len;
+	usb_rx_queued = 1;
+	return 1;
+}
 
 static int64_t
-usb_rx(uint8_t *buf, uint64_t len)
+usb_rx(uint8_t *buf, uint64_t len, int command)
 {
-	if (usb_rx_queued) {
-		usb_rx_queued = 0;      /* (every command is received the same way, into the same buffer) */
-	} else if (EFI_ERROR(USB->send(USB_EP_OUT, len, buf))) {
+	if (buf != usb_rx_buf || len == 0 || len > USB_CHUNK) return -1;
+	if (usb_rx_queued || usb_rx_done) {
+		if (len != usb_rx_limit) return -1;
+	} else if (!usb_queue_rx(len)) {
 		return -1;
 	}
-	return usb_wait(USB_EP_OUT);
+	/* Keep the final download length exact: padding it could require a host
+	 * ZLP when the final data length is a whole number of USB packets. */
+	int64_t n = usb_wait(USB_EP_OUT, command);
+	return n >= 0 && (uint64_t)n <= len ? n : -1;
 }
 
 static int64_t
 usb_tx(const uint8_t *data, uint64_t len)
 {
-	if (data != usb_tx_buf) {
-		memcpy(usb_tx_buf, data, len);
-	}
+	if (!usb_connected || usb_session_failed || usb_tx_queued || len > USB_CHUNK) return -1;
+	if (data != usb_tx_buf) memcpy(usb_tx_buf, data, (size_t)len);
 	if (EFI_ERROR(USB->send(USB_EP_IN, len, usb_tx_buf))) {
+		usb_fail_session();
 		return -1;
 	}
-	return usb_wait(USB_EP_IN);
+	usb_tx_limit = len;
+	usb_tx_done = 0;
+	usb_tx_queued = 1;
+	int64_t n = usb_wait(USB_EP_IN, 0);
+	return n >= 0 && (uint64_t)n == len ? n : -1;
 }
 
 static void
 fb_reply(const char *code, const char *text)
 {
 	uint32_t n = 0;
+	if (!usb_connected || usb_session_failed) return;
 	for (; *code; code++) {
 		usb_tx_buf[n++] = (uint8_t)*code;
 	}
@@ -3609,6 +4471,8 @@ fb_command(char *cmd)
 			const char *var = cmd + 7;
 			if (str_eq(var, "product")) {
 				fb_reply("OKAY", "xnuloader");
+			} else if (str_eq(var, "serialno")) {
+				fb_reply("OKAY", "MONA000000");
 			} else if (str_eq(var, "version")) {
 				fb_reply("OKAY", "0.5");
 			} else if (str_eq(var, "max-download-size")) {
@@ -3659,14 +4523,21 @@ fb_command(char *cmd)
 				return;
 			}
 			fb_reply_data(total);
+			uint64_t last_mb = 0;
 			while (got < total) {
 				uint64_t want = total - got > USB_CHUNK ? USB_CHUNK : total - got;
-				int64_t r = usb_rx(usb_rx_buf, want);
+				int64_t r = usb_rx(usb_rx_buf, want, 0);
 				if (r <= 0) {
 					break;
 				}
 				memcpy(dest + got, usb_rx_buf, (size_t)r);
 				got += (uint64_t)r;
+				BS->set_watchdog_timer(0, 0, 0, NULL);
+				if ((got >> 20) >= last_mb + 100) {
+					last_mb = got >> 20;
+					print("usb: downloaded %d / %d MB\n", last_mb, (uint64_t)(total >> 20));
+					flush_log();
+				}
 			}
 			if (got == total) {
 				if (to_ramdisk) {
@@ -3681,12 +4552,12 @@ fb_command(char *cmd)
 			fb_reply_data(staged_len);
 			while (sent < staged_len) {
 				uint64_t chunk = staged_len - sent > USB_CHUNK ? USB_CHUNK : staged_len - sent;
-				if (usb_tx((const uint8_t *)staged_data + sent, chunk) < 0) {
+				if (usb_tx((const uint8_t *)staged_data + sent, chunk) != (int64_t)chunk) {
 					break;
 				}
 				sent += chunk;
 			}
-			fb_reply("OKAY", "");
+			fb_reply(sent == staged_len ? "OKAY" : "FAIL", sent == staged_len ? "" : "short upload");
 		} else if (starts_with(cmd, "oem screenshot")) {
 			/* stage the raw framebuffer; "getvar screen" gives its geometry */
 			if (SCREEN.base == 0) {
@@ -3769,31 +4640,26 @@ fb_command(char *cmd)
 static void
 usb_poll_command(void)
 {
-	uint32_t msg = UsbDeviceEventNoEvent;
-	uint64_t size = 0, n;
-	usb_device_event_data data;
 	char cmd[128];
 
-	if (USB == NULL) {
-		return;         /* this run was not started over USB */
+	if (USB == NULL || usb_abort_failed) return;
+	/* Drain a bounded batch so live-kernel supervision always gets control back. */
+	for (unsigned i = 0; i < USB_EVENT_BUDGET; i++) {
+		if (!usb_pump_event()) break;
+		if (usb_rx_done) break;
 	}
-	if (!usb_rx_queued && usb_connected && !EFI_ERROR(USB->send(USB_EP_OUT, 511, usb_rx_buf))) {
-		usb_rx_queued = 1;
-	}
-	USB->handle_event(&msg, &size, &data);
-	if (msg == UsbDeviceEventDeviceStateChange) {
-		usb_connected = (data.device_state == UsbDeviceStateConnected);
-		usb_rx_queued = 0;
+	if (!usb_connected || usb_session_failed) return;
+	if (!usb_rx_done) {
+		if (!usb_rx_queued) usb_queue_rx(USB_CHUNK);
 		return;
 	}
-	if (msg != UsbDeviceEventTransferNotification || data.transfer.endpoint_index != USB_EP_OUT) {
+	int64_t n = usb_rx_result;
+	usb_rx_done = 0;
+	if (n <= 0) return;
+	if (n >= (int64_t)sizeof(cmd)) {
+		fb_reply("FAIL", "command too long");
 		return;
 	}
-	usb_rx_queued = 0;
-	if (data.transfer.status != UsbDeviceTransferStatusCompleteOK || data.transfer.bytes_completed == 0) {
-		return;
-	}
-	n = data.transfer.bytes_completed < sizeof(cmd) - 1 ? data.transfer.bytes_completed : sizeof(cmd) - 1;
 	memcpy(cmd, usb_rx_buf, (size_t)n);
 	cmd[n] = 0;
 	fb_command(cmd);
@@ -3802,21 +4668,25 @@ usb_poll_command(void)
 static void
 usb_command_loop(void)
 {
-	screen_quiet = 1;
+	screen_quiet = 0;
+	wdt_disable();
 	for (;;) {
 		char cmd[128];
 		int64_t n;
 
-		if (!usb_connected) {
-			usb_wait(0xff); /* returns on the next cable state change */
+		wdt_disable();
+		wdt_pet();
+		if (!usb_connected || usb_session_failed) {
+			usb_wait(0xff, 1); /* pump enumeration until a usable connection */
 			continue;
 		}
-		n = usb_rx(usb_rx_buf, 511);
+		n = usb_rx(usb_rx_buf, USB_CHUNK, 1);
 		if (n <= 0) {
 			continue;
 		}
 		if (n > (int64_t)sizeof(cmd) - 1) {
-			n = sizeof(cmd) - 1;
+			fb_reply("FAIL", "command too long");
+			continue;
 		}
 		memcpy(cmd, usb_rx_buf, (size_t)n);
 		cmd[n] = 0;
@@ -3855,7 +4725,7 @@ fw_cfg_read(void *buf, uint32_t len)
 }
 
 static void
-ramfb_phone_screen(void)
+__attribute__((unused)) ramfb_phone_screen(void)
 {
 	static struct {
 		uint64_t addr;
@@ -3915,37 +4785,99 @@ efi_main(efi_handle image, efi_system_table *st)
 	ST = st;
 	BS = st->bs;
 	IMAGE = image;
+#if defined(HAKIOS_MONA_USB_PROBE)
+	/* Embedded-FV USB bring-up: independent of the RAM kernel container and BDS. */
+	PLAT = &platform_mona;
+	BS->set_watchdog_timer(0, 0, 0, NULL);
+	if (!real_stall && BS && BS->stall) {
+		real_stall = BS->stall;
+		BS->stall = my_stall_hook;
+	}
+	print("== MONA EMBEDDED USB PROBE ==\n");
+	if (usb_start())
+		usb_command_loop();
+	__asm__ volatile("msr daifset, #0xf" ::: "memory");
+	for (;;) __asm__ volatile("nop");
+#endif
+#if defined(HAKIOS_MONA_SPLASH_DIAGNOSTICS)
+	mona_probe_color(0xFF404040U); /* Dark gray: EFI application entry reached. */
+#endif
 
 	BS->set_watchdog_timer(0, 0, 0, NULL);
-	print("== XNULOADER v3 ==\n");
+	if (!real_stall && BS && BS->stall) {
+		real_stall = BS->stall;
+		BS->stall = my_stall_hook;
+	}
+#if defined(HAKIOS_PLATFORM_MONA)
+	PLAT = &platform_mona;
+	splash_init();
+	splash_render_layout();
+	splash_console_init();
+#endif
+	print("== XNULOADER v65 ==\n");
 	print("CurrentEL=%x MIDR=%x MMFR0=%x CNTFRQ=%d image=%x\n", READ_SYSREG(CurrentEL) >> 2, READ_SYSREG(MIDR_EL1),
 	    READ_SYSREG(ID_AA64MMFR0_EL1), READ_SYSREG(CNTFRQ_EL0), (uint64_t)(uintptr_t)&__ImageBase);
 
+#if defined(HAKIOS_PLATFORM_MONA)
+	PLAT = &platform_mona;
+#else
 	PLAT = &platform_qemu_virt;
+#endif
 	if (EFI_ERROR(BS->locate_protocol(&gop_guid, NULL, (void **)&GOP)) || GOP->mode == NULL ||
 	    GOP->mode->info == NULL || GOP->mode->fb_base == 0) {
 		GOP = NULL;                     /* no display (QEMU without -device ramfb) */
+#if defined(HAKIOS_PLATFORM_MONA)
+		SCREEN.base = 0xB8000000ULL;
+		SCREEN.width = 1220;
+		SCREEN.height = 2712;
+		SCREEN.stride = 1220 * 4;
+#endif
 	} else {
 		SCREEN.base = GOP->mode->fb_base;
 		SCREEN.width = GOP->mode->info->width;
 		SCREEN.height = GOP->mode->info->height;
 		SCREEN.stride = GOP->mode->info->pixels_per_scanline * 4;
-		if (SCREEN.base == 0xE1000000ULL) {
+#if defined(HAKIOS_PLATFORM_MONA)
+		PLAT = &platform_mona;
+#else
+		if (PLAT == &platform_mona) {
+			/* Keep the Moto platform even if firmware changes its framebuffer address. */
+		} else if (SCREEN.base == 0xE1000000ULL) {
 			PLAT = &platform_redwood;
 		} else {
 			ramfb_phone_screen();
 		}
+#endif
 		print("display %d x %d at %x\n", (uint64_t)SCREEN.width, (uint64_t)SCREEN.height, SCREEN.base);
 	}
 	print("platform %s\n", PLAT->name);
 
 	install_exception_hook();
-	wdt_arm();
+	wdt_disable();
+	uint64_t wdt_ctl = 0, wdt_since = 0;
+	uint64_t wdt_st = smc_call(VIRT_WDT_STATUS, 0, 0, &wdt_ctl, &wdt_since);
+	print("wdt: status=%x ctl=%x since=%x qcom_wdog=%x\n", wdt_st, wdt_ctl, wdt_since, (uint64_t)(uintptr_t)QCOM_WDOG);
 
 	int have_payload = parse_payload(&pi, 0);
-	if (have_payload && pi.usb_mode && usb_start()) {
-		flush_log();
-		usb_command_loop();
+#if defined(HAKIOS_MONA_SPLASH_DIAGNOSTICS)
+	if (!have_payload || !pi.usb_mode)
+		mona_probe_stop(0xFFFF0000U); /* Red/blue: expected USB payload not found. */
+#endif
+	if (have_payload && pi.usb_mode) {
+		charger_start();
+		print("usb: mode requested, initializing...\n");
+		if (usb_start()) {
+			print("usb: entered command loop (fastboot active)\n");
+			flush_log();
+			usb_command_loop();
+		} else {
+			print("usb: failed to start! halting...\n");
+			flush_log();
+			for (;;) {
+				if (wdt_armed) wdt_pet();
+				BS->stall(1000000);
+			}
+		}
 	}
 
 	/* One-shot mode: run the kernel that came with the image, then reset. */

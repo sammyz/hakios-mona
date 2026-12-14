@@ -7,3 +7,5 @@
 # the processors: how many, and -- once the system has settled -- whether they work at the same time
 /redwood/bin/cpu_test
 /redwood/bin/cpu_test 240 &
+# a way in over the network, only with boot-arg rshell=1 (src/rshell.c; it leaves at once without)
+/redwood/bin/rshell &

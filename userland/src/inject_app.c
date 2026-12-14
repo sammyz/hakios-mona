@@ -14,6 +14,7 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <execinfo.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <signal.h>
@@ -28,16 +29,44 @@ extern const void *_dyld_get_shared_cache_range(size_t *length);
 #define CACHE_BASE 0x180000000UL
 
 static uintptr_t slide;
+static char crash_text[4096];           /* what crash_note() kept (below) */
+static void crash_note(const char *text);
+extern int hakios_cxx_exception(char *buffer, size_t size);   /* src/inject_cxx.cpp */
+extern void *hakios_cxx_object(void);
+static void ns_exception_note(id exception);
+/* sys/reason.h: the exit reason the kernel keeps and the crash report shows ("termination") */
+extern void abort_with_reason(uint32_t reason_namespace, uint64_t reason_code, const char *reason_string,
+    uint64_t reason_flags) __attribute__((noreturn));
+#define OS_REASON_OBJC_NS       14
 static int console = -1;
 static const char *who = "?";
 
 static void
 say(const char *text, size_t length)
 {
+	static int file = -2;
+
 	if (console < 0) {
 		console = open("/dev/console", O_WRONLY);
 	}
 	(void)write(console >= 0 ? console : 2, text, length);
+	/*
+	 * A sandboxed application may not open the console at all: the same lines go into
+	 * hakios.log in its own temporary directory as well ($TMPDIR, inside its data container).
+	 */
+	if (file == -2) {
+		char path[1024];
+		size_t got = confstr(_CS_DARWIN_USER_TEMP_DIR, path, sizeof(path) - 16);
+
+		file = -1;
+		if (got > 0 && got < sizeof(path) - 16) {
+			strlcat(path, "/hakios.log", sizeof(path));
+			file = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+		}
+	}
+	if (file >= 0) {
+		(void)write(file, text, length);
+	}
 }
 
 static void
@@ -56,6 +85,27 @@ killed(int number, siginfo_t *info, void *context)
 	line[k++] = '\n';
 	say(line, (size_t)k);
 	signal(number, SIG_DFL);
+	if (number == SIGABRT) {
+		/* an uncaught C++ exception (libc++abi's terminate handler aborts with it still current) */
+		char cxx[1024];
+		int c = hakios_cxx_exception(cxx, sizeof(cxx) - 1);
+		if (c > 0) {
+			c = c < (int)sizeof(cxx) - 1 ? c : (int)sizeof(cxx) - 2;
+			cxx[c] = '\n';
+			say(cxx, (size_t)c + 1);
+			cxx[c] = 0;
+			crash_note(" | ");
+			crash_note(cxx);
+			void *object = strstr(cxx, "NSException") != NULL ? hakios_cxx_object() : NULL;
+			if (object != NULL && *(id *)object != NULL) {
+				ns_exception_note(*(id *)object);
+			}
+		}
+	}
+	if (number == SIGABRT && crash_text[0] != 0) {
+		/* what was noted (exceptions, the library's own start) as the exit reason: the report's "termination" */
+		abort_with_reason(OS_REASON_OBJC_NS, 1, crash_text, 0);
+	}
 	raise(number);
 }
 
@@ -320,6 +370,21 @@ __attribute__((used)) static struct {
 	(const void *)watched_spawn, (const void *)posix_spawn
 };
 
+/* Safari's QR detection in pictures (see hakios_app_init): "no alternate URL", "no QR code" */
+static IMP alternate_url, qr_feature;
+
+static id
+no_alternate_url(__unused id self, __unused SEL selector, __unused id web_view, __unused id image, __unused void *info)
+{
+	return nil;
+}
+
+static id
+no_qr_feature(__unused id self, __unused SEL selector, __unused id image)
+{
+	return nil;
+}
+
 /* Put ours in the place of a method, keeping the one that was there. */
 static void
 watch(const char *name, const char *selector, IMP ours, void *theirs)
@@ -330,6 +395,134 @@ watch(const char *name, const char *selector, IMP ours, void *theirs)
 	if (method != NULL && method_getImplementation(method) != ours) {
 		*(IMP *)theirs = method_setImplementation(method, ours);
 	}
+}
+
+/*
+ * Every Objective-C exception as it is thrown: its name, its reason and where it came from (an
+ * application's crash report here keeps "abort() called" and nothing of the exception that did it).
+ */
+typedef id (*objc_exception_preprocessor)(id exception);
+extern objc_exception_preprocessor objc_setExceptionPreprocessor(objc_exception_preprocessor fn);
+static objc_exception_preprocessor previous_preprocessor;
+
+static const char *
+utf8_of(id object, const char *selector)
+{
+	id value = object ? ((id (*)(id, SEL))objc_msgSend)(object, sel_registerName(selector)) : NULL;
+
+	if (value == NULL) {
+		return "(none)";
+	}
+	const char *text = ((const char *(*)(id, SEL))objc_msgSend)(value, sel_registerName("UTF8String"));
+	return text ? text : "(none)";
+}
+
+/*
+ * The crash report's "Application Specific Information": ReportCrash reads the __crash_info section of
+ * every image in the process (crashreporter_annotations_t). A sandboxed application can write to neither
+ * the console nor a file of ours, but this reaches the report: the last few exceptions thrown.
+ */
+struct crashreporter_annotations {
+	uint64_t version, message, signature_string, backtrace, message2, thread, dialog_mode, abort_cause;
+};
+__attribute__((section("__DATA,__crash_info"), used))
+static struct crashreporter_annotations crash_info = { 5, 0, 0, 0, 0, 0, 0, 0 };
+
+static void
+crash_note(const char *text)
+{
+	size_t have = strlen(crash_text), add = strlen(text);
+
+	if (have + add >= sizeof(crash_text)) {         /* (the oldest goes) */
+		size_t drop = have + add - sizeof(crash_text) + 1;
+
+		drop = drop < have ? drop : have;
+		memmove(crash_text, crash_text + drop, have - drop + 1);
+		have -= drop;
+	}
+	strlcat(crash_text, text, sizeof(crash_text));
+	crash_info.message = (uint64_t)(uintptr_t)crash_text;
+}
+
+static id
+thrown(id exception)
+{
+	char line[1200];
+	void *frames[24];
+	int n = snprintf(line, sizeof(line), "hakios: %s: exception %s: %s\n", who, utf8_of(exception, "name"),
+	    utf8_of(exception, "reason"));
+
+	say(line, (size_t)(n > 0 ? (n < (int)sizeof(line) ? n : (int)sizeof(line) - 1) : 0));
+	crash_note(line + 8);                           /* (without "hakios: ") */
+	int count = backtrace(frames, 24);
+	for (int i = 0; i < count; i++) {
+		Dl_info info;
+		uintptr_t pc = (uintptr_t)frames[i];
+
+		if (dladdr(frames[i], &info) && info.dli_fname != NULL) {
+			const char *base = strrchr(info.dli_fname, '/');
+			n = snprintf(line, sizeof(line), "hakios: %s:   %s + %#lx  %s\n", who, base ? base + 1 : info.dli_fname,
+			    (unsigned long)(pc - (uintptr_t)info.dli_fbase), info.dli_sname ? info.dli_sname : "");
+		} else {
+			n = snprintf(line, sizeof(line), "hakios: %s:   %#lx\n", who, (unsigned long)(pc - slide));
+		}
+		say(line, (size_t)(n > 0 ? n : 0));
+		if (i >= 2 && i < 14) {
+			char *at = strstr(line, ":   ");      /* " IMAGE + OFFSET SYMBOL", short */
+
+			crash_note(at != NULL ? at + 2 : line);
+		}
+	}
+	return previous_preprocessor ? previous_preprocessor(exception) : exception;
+}
+
+/* the one that is not caught: noted once more, then whoever handled it before */
+typedef void (*objc_uncaught_exception_handler)(id exception);
+extern objc_uncaught_exception_handler objc_setUncaughtExceptionHandler(objc_uncaught_exception_handler fn);
+static objc_uncaught_exception_handler previous_uncaught;
+
+/*
+ * An NSException that reached libc++abi's terminate handler without the Objective-C hooks seeing it:
+ * its name, reason and the stack it was thrown from (callStackReturnAddresses), as IMAGE + OFFSET.
+ */
+static void
+ns_exception_note(id exception)
+{
+	char line[1200];
+	int n = snprintf(line, sizeof(line), "\nNSException %s: %s\nthrown from:", utf8_of(exception, "name"),
+	    utf8_of(exception, "reason"));
+	id stack = ((id (*)(id, SEL))objc_msgSend)(exception, sel_registerName("callStackReturnAddresses"));
+	unsigned long count = stack != NULL ? ((unsigned long (*)(id, SEL))objc_msgSend)(stack, sel_registerName("count")) : 0;
+
+	crash_note(line);
+	say(line, (size_t)(n > 0 && n < (int)sizeof(line) ? n : 0));
+	for (unsigned long i = 0; i < count && i < 24; i++) {
+		id number = ((id (*)(id, SEL, unsigned long))objc_msgSend)(stack, sel_registerName("objectAtIndex:"), i);
+		uintptr_t pc = ((uintptr_t (*)(id, SEL))objc_msgSend)(number, sel_registerName("unsignedLongValue"));
+		Dl_info info;
+
+		if (dladdr((void *)pc, &info) && info.dli_fname != NULL) {
+			const char *base = strrchr(info.dli_fname, '/');
+			n = snprintf(line, sizeof(line), "\n %s+%#lx %s", base ? base + 1 : info.dli_fname,
+			    (unsigned long)(pc - (uintptr_t)info.dli_fbase), info.dli_sname ? info.dli_sname : "");
+		} else {
+			n = snprintf(line, sizeof(line), "\n %#lx", (unsigned long)(pc - slide));
+		}
+		crash_note(line);
+		say(line, (size_t)(n > 0 && n < (int)sizeof(line) ? n : 0));
+	}
+	say("\n", 1);
+}
+
+static void
+uncaught(id exception)
+{
+	char line[1200];
+
+	snprintf(line, sizeof(line), "UNCAUGHT %s: %s\n", utf8_of(exception, "name"), utf8_of(exception, "reason"));
+	crash_note(line);
+	say(line, strlen(line));
+	abort_with_reason(OS_REASON_OBJC_NS, 2, crash_text, 0);     /* (the report's "termination") */
 }
 
 __attribute__((constructor))
@@ -353,7 +546,25 @@ hakios_app_init(void)
 	 * what it is about to die of ("Fatal error: ..."), so it is pointed at the console.
 	 */
 	console = open("/dev/console", O_WRONLY);
-	if (console >= 0) {
+	/*
+	 * ... or, better, at a file that can be read afterwards: what reaches the console is seen by no one
+	 * (it is not the kernel's message buffer). $TMPDIR/stderr.log, inside its data container, and the
+	 * exit reason says where.
+	 */
+	char err_path[1024];
+	size_t got = confstr(_CS_DARWIN_USER_TEMP_DIR, err_path, sizeof(err_path) - 16);
+	int err_file = -1;
+	if (got > 0 && got < sizeof(err_path) - 16) {
+		strlcat(err_path, "/stderr.log", sizeof(err_path));
+		err_file = open(err_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	}
+	if (err_file >= 0) {
+		dup2(err_file, 2);
+		close(err_file);
+		crash_note("stderr: ");
+		crash_note(err_path);
+		crash_note("\n");
+	} else if (console >= 0) {
 		dup2(console, 2);
 	}
 	action.sa_sigaction = killed;
@@ -362,8 +573,41 @@ hakios_app_init(void)
 	for (unsigned i = 0; i < sizeof(signals) / sizeof(signals[0]); i++) {
 		sigaction(signals[i], &action, NULL);
 	}
+	previous_preprocessor = objc_setExceptionPreprocessor(thrown);
+	n = snprintf(line, sizeof(line), "%s: libhakios.app loaded (uid %d)\n", name, (int)getuid());
+	crash_note(line);
+	/*
+	 * CoreFoundation and UIKit put in their own preprocessor and uncaught handler as they start,
+	 * which may be after this: both again once the main queue runs, after every initializer.
+	 */
+	dispatch_async(dispatch_get_main_queue(), ^{
+		objc_exception_preprocessor now = objc_setExceptionPreprocessor(thrown);
+
+		if (now != thrown) {
+			previous_preprocessor = now;
+		}
+		previous_uncaught = objc_setUncaughtExceptionHandler(uncaught);
+		crash_note("main queue: exception hooks in place\n");
+	});
+	setenv("OS_ACTIVITY_DT_MODE", "YES", 1);        /* (its os_log on standard error too, i.e. the console) */
 	if (strcmp(name, "Sileo") == 0) {
 		dispatch_async(dispatch_get_main_queue(), ^{ keep_to_the_repositories(); });
+	}
+	/*
+	 * Safari looks for a QR code in the pictures of a page (-[TabDocument _webView:alternateURLFromImage:
+	 * userInfo:] -> _SFQRCodeDetectionController -> -[BCSQRCodeParser _qrCodeFeatureFromImage:] ->
+	 * +[CIDetector detectorOfType:...]), and CoreImage's context for that is an EAGL one
+	 * (+[CIContext internalContextWithEAGLContext:options:]), which calls through a null pointer here:
+	 * youtube.com crashed Safari every time (EXC_BAD_ACCESS at 0). So no picture has a QR code in it.
+	 * Only these two in Safari: not the file and download watchers below.
+	 */
+	if (strcmp(name, "MobileSafari") == 0) {
+		watch("TabDocument", "_webView:alternateURLFromImage:userInfo:", (IMP)no_alternate_url, &alternate_url);
+		watch("BCSQRCodeParser", "_qrCodeFeatureFromImage:", (IMP)no_qr_feature, &qr_feature);
+		n = snprintf(line, sizeof(line), "hakios: MobileSafari: QR detection in pictures off (%s, %s)\n",
+		    alternate_url ? "TabDocument" : "TabDocument not found", qr_feature ? "BCSQRCodeParser" : "parser not loaded yet");
+		say(line, (size_t)(n > 0 ? n : 0));
+		return;
 	}
 	watch("UIApplication", "beginBackgroundTaskWithExpirationHandler:", (IMP)watched_begin_task, &begin_task);
 	/*

@@ -74,6 +74,50 @@
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
 extern void loader_log_putc(char c);
+extern bool hakios_adsp_is_mona(void);
+extern bool hakios_adsp_gpr(uint32_t src_port, uint32_t dest_port, uint32_t token, uint32_t opcode, const void *payload,
+    uint32_t length, uint32_t ms, struct hakios_apr_answer *answer);
+
+struct mic_hw {
+	const char *name;
+	uint32_t va_macro_phys, swr_phys, lpi_phys, lpi_high_phys, lpi_slew_phys;
+	unsigned reset_gpio;
+	uint64_t codec_tx_id;
+	bool has_tx_hctl;
+};
+
+static const struct mic_hw mic_redwood = {
+	.name = "redwood",
+	.va_macro_phys = 0x03370000,
+	.swr_phys = 0x03230000,
+	.lpi_phys = 0x033c0000,
+	.lpi_high_phys = 0x033ce000,
+	.lpi_slew_phys = 0x0355a000,
+	.reset_gpio = 83,
+	.codec_tx_id = 0x000d01170223ull,     /* wcd938x-tx-slave */
+	.has_tx_hctl = true,
+};
+
+/*
+ * mona (live.nodes.json):
+ *   va-macro@33F0000 (0x033f0000), va_swr_master swrm-io-base (0x033b0000),
+ *   lpi_pinctrl@3440000 (0x03440000, slew 0x034da000, gpio14 at +0xe000 = 0x0344e000),
+ *   wcd_reset_active gpio102, wcd937x-tx-slave reg 0x0a01170223.
+ */
+static const struct mic_hw mic_mona_hw = {
+	.name = "mona",
+	.va_macro_phys = 0x033f0000,
+	.swr_phys = 0x033b0000,
+	.lpi_phys = 0x03440000,
+	.lpi_high_phys = 0x0344e000,
+	.lpi_slew_phys = 0x034da000,
+	.reset_gpio = 102,
+	.codec_tx_id = 0x000a01170223ull,     /* wcd937x-tx-slave */
+	.has_tx_hctl = false,
+};
+
+static const struct mic_hw *hw = &mic_redwood;
+static bool mic_mona;
 
 static LCK_GRP_DECLARE(mic_lock_group, "hakios-mic");
 static LCK_MTX_DECLARE(mic_lock, &mic_lock_group);      /* what is asked for, and given back */
@@ -360,9 +404,91 @@ devote(uint32_t block)
 	voted[block] = false;
 }
 
+/* mona Q6PRM votes & MCLKs (q6prm.c / q6dsp-lpass-ports.h) */
+#define GPR_PRM_IID                             2u
+#define PRM_CMD_REQUEST_HW_RSC                  0x0100100fu
+#define PRM_CMD_RSP_REQUEST_HW_RSC              0x02001002u
+#define PRM_CMD_RELEASE_HW_RSC                  0x01001010u
+#define PRM_CMD_RSP_RELEASE_HW_RSC              0x02001003u
+#define PARAM_ID_RSC_HW_CORE                    0x08001032u
+#define PARAM_ID_RSC_AUDIO_HW_CLK               0x0800102cu
+#define Q6PRM_HW_CORE_ID_LPASS                  1u
+#define Q6PRM_HW_CORE_ID_DCODEC                 2u
+#define LPASS_CLK_ID_VA_CORE_MCLK               56u
+#define LPASS_CLK_ID_TX_CORE_MCLK               57u
+#define LPASS_CLK_ID_TX_CORE_NPL_MCLK           58u
+
+static bool va_clock;
+
+static bool
+prm_cmd(const char *what, uint32_t opcode, const void *payload, uint32_t length, uint32_t wanted)
+{
+	struct hakios_apr_answer answer;
+
+	if (!hakios_adsp_gpr(GPR_PRM_IID, GPR_PRM_IID, 0, opcode, payload, length, APR_WAIT_MS, &answer)) {
+		say("mic: %s (GPR opcode %#x): NO ANSWER\n", what, opcode);
+		return false;
+	}
+	if (answer.opcode != wanted || answer.words[0] != 0) {
+		say("mic: %s: refused (opcode %#x, status %#x)\n", what, answer.opcode, answer.words[0]);
+		return false;
+	}
+	say("mic: %s: done\n", what);
+	return true;
+}
+
+static bool
+prm_core(const char *what, uint32_t core_id, bool enable)
+{
+	struct {
+		uint32_t lsw, msw, handle, sz, miid, pid, psz, err, core;
+	} __attribute__((packed)) pkt = {
+		0, 0, 0, 20, GPR_PRM_IID, PARAM_ID_RSC_HW_CORE, 4, 0, core_id
+	};
+
+	return prm_cmd(what, enable ? PRM_CMD_REQUEST_HW_RSC : PRM_CMD_RELEASE_HW_RSC, &pkt, sizeof(pkt),
+	    enable ? PRM_CMD_RSP_REQUEST_HW_RSC : PRM_CMD_RSP_RELEASE_HW_RSC);
+}
+
+static bool
+prm_clk(const char *what, uint32_t clk_id, bool enable)
+{
+	if (enable) {
+		struct {
+			uint32_t lsw, msw, handle, sz, miid, pid, psz, err, num, id, hz, attr, root;
+		} __attribute__((packed)) req = {
+			0, 0, 0, 36, GPR_PRM_IID, PARAM_ID_RSC_AUDIO_HW_CLK, 20, 0, 1, clk_id, CLOCK_HZ, CLOCK_COUPLE_NO, 0
+		};
+
+		return prm_cmd(what, PRM_CMD_REQUEST_HW_RSC, &req, sizeof(req), PRM_CMD_RSP_REQUEST_HW_RSC);
+	} else {
+		struct {
+			uint32_t lsw, msw, handle, sz, miid, pid, psz, err, num, id;
+		} __attribute__((packed)) rel = {
+			0, 0, 0, 24, GPR_PRM_IID, PARAM_ID_RSC_AUDIO_HW_CLK, 8, 0, 1, clk_id
+		};
+
+		return prm_cmd(what, PRM_CMD_RELEASE_HW_RSC, &rel, sizeof(rel), PRM_CMD_RSP_RELEASE_HW_RSC);
+	}
+}
+
 static bool
 clocks_on(void)
 {
+	if (mic_mona) {
+		if (!prm_core("Q6PRM LPASS HW macro vote", Q6PRM_HW_CORE_ID_LPASS, true)) {
+			return false;
+		}
+		voted[LPASS_HW_MACRO_BLOCK] = true;
+		if (!prm_core("Q6PRM LPASS HW dcodec vote", Q6PRM_HW_CORE_ID_DCODEC, true)) {
+			return false;
+		}
+		voted[LPASS_HW_DCODEC_BLOCK] = true;
+		va_clock = prm_clk("Q6PRM VA core MCLK (19.2 MHz)", LPASS_CLK_ID_VA_CORE_MCLK, true);
+		core_clock = prm_clk("Q6PRM TX core MCLK (19.2 MHz)", LPASS_CLK_ID_TX_CORE_MCLK, true);
+		npl_clock = prm_clk("Q6PRM TX NPL MCLK (19.2 MHz)", LPASS_CLK_ID_TX_CORE_NPL_MCLK, true);
+		return va_clock && core_clock && npl_clock;
+	}
 	if (!vote(LPASS_HW_MACRO_BLOCK, "LPASS_HW_MACRO") || !vote(LPASS_HW_DCODEC_BLOCK, "LPASS_HW_DCODEC")) {
 		return false;
 	}
@@ -377,6 +503,29 @@ clocks_on(void)
 static void
 clocks_off(void)
 {
+	if (mic_mona) {
+		if (npl_clock) {
+			(void)prm_clk("Q6PRM TX NPL MCLK off", LPASS_CLK_ID_TX_CORE_NPL_MCLK, false);
+			npl_clock = false;
+		}
+		if (core_clock) {
+			(void)prm_clk("Q6PRM TX core MCLK off", LPASS_CLK_ID_TX_CORE_MCLK, false);
+			core_clock = false;
+		}
+		if (va_clock) {
+			(void)prm_clk("Q6PRM VA core MCLK off", LPASS_CLK_ID_VA_CORE_MCLK, false);
+			va_clock = false;
+		}
+		if (voted[LPASS_HW_DCODEC_BLOCK]) {
+			(void)prm_core("Q6PRM dcodec unvote", Q6PRM_HW_CORE_ID_DCODEC, false);
+			voted[LPASS_HW_DCODEC_BLOCK] = false;
+		}
+		if (voted[LPASS_HW_MACRO_BLOCK]) {
+			(void)prm_core("Q6PRM macro unvote", Q6PRM_HW_CORE_ID_LPASS, false);
+			voted[LPASS_HW_MACRO_BLOCK] = false;
+		}
+		return;
+	}
 	if (npl_clock) {
 		(void)afe_clock("the TX macro's NPL clock, off", CLOCK_TX_NPL, false);
 		npl_clock = false;
@@ -431,19 +580,21 @@ look(void)
 	}
 	(void)get(&lpi_high, "gpio14 config (SoundWire TX data 2)", 0);
 	(void)get(&lpi_high, "gpio14 in/out", 4);
-	(void)get(&tlmm, "gpio83 config (the codec's reset)", 0x1000 * 83);
-	(void)get(&tlmm, "gpio83 in/out", 0x1000 * 83 + 4);
+	(void)get(&tlmm, "gpio reset config (the codec's reset)", 0x1000 * hw->reset_gpio);
+	(void)get(&tlmm, "gpio reset in/out", 0x1000 * hw->reset_gpio + 4);
 	/* (last: the master is a block of its own, and not yet known; with its version above 1.5.1 the votes are all it needs) */
 	for (size_t i = 0; i < sizeof(swr) / sizeof(swr[0]); i++) {
 		(void)get(&tx_swr, swr[i].name, swr[i].offset);
 	}
-	(void)get(&tx_hctl, "HCTL (0x32a90a8)", 0x0a8);
+	if (hw->has_tx_hctl) {
+		(void)get(&tx_hctl, "HCTL (0x32a90a8)", 0x0a8);
+	}
 }
 
 /* ---- the codec's reset, the master's pins ------------------------------------------------------------ */
 
-#define TLMM_CFG_83             (0x1000 * 83)
-#define TLMM_IO_83              (0x1000 * 83 + 4)
+#define TLMM_CFG_RESET          (0x1000 * hw->reset_gpio)
+#define TLMM_IO_RESET           (0x1000 * hw->reset_gpio + 4)
 static uint32_t found_reset_cfg, found_reset_io;
 static bool reset_taken;
 
@@ -453,16 +604,16 @@ reset_release(void)
 	if (tlmm.base == 0) {
 		tlmm.base = ml_io_map(tlmm.phys, tlmm.size);
 	}
-	found_reset_cfg = rd(tlmm.base + TLMM_CFG_83);
-	found_reset_io = rd(tlmm.base + TLMM_IO_83);
+	found_reset_cfg = rd(tlmm.base + TLMM_CFG_RESET);
+	found_reset_io = rd(tlmm.base + TLMM_IO_RESET);
 	reset_taken = true;
 	/* the sleep state: gpio, 16 mA, no pull, output low; 20 us; the active state: output high */
-	if (!put(&tlmm, "gpio83 out (the codec's reset)", TLMM_IO_83, 0, 2) ||
-	    !put(&tlmm, "gpio83 config: gpio, 16 mA, no pull, output", TLMM_CFG_83, 0x3c0, 0x3ff)) {
+	if (!put(&tlmm, "codec reset out (low)", TLMM_IO_RESET, 0, 2) ||
+	    !put(&tlmm, "codec reset config: gpio, 16 mA, no pull, output", TLMM_CFG_RESET, 0x3c0, 0x3ff)) {
 		return false;
 	}
 	spin_us(30);
-	if (!put(&tlmm, "gpio83 out: high (the codec out of reset)", TLMM_IO_83, 2, 2)) {
+	if (!put(&tlmm, "codec reset out: high (out of reset)", TLMM_IO_RESET, 2, 2)) {
 		return false;
 	}
 	spin_us(30);
@@ -476,9 +627,9 @@ reset_restore(void)
 		return;
 	}
 	broken = false;         /* (putting back is done whatever went before) */
-	(void)put(&tlmm, "gpio83 out: low (the codec in reset)", TLMM_IO_83, 0, 2);
-	(void)put(&tlmm, "gpio83 config, as it was found", TLMM_CFG_83, found_reset_cfg, 0x3ff);
-	(void)put(&tlmm, "gpio83 out, as it was found", TLMM_IO_83, found_reset_io & 2, 2);
+	(void)put(&tlmm, "codec reset out: low", TLMM_IO_RESET, 0, 2);
+	(void)put(&tlmm, "codec reset config, as it was found", TLMM_CFG_RESET, found_reset_cfg, 0x3ff);
+	(void)put(&tlmm, "codec reset out, as it was found", TLMM_IO_RESET, found_reset_io & 2, 2);
 	reset_taken = false;
 }
 
@@ -576,7 +727,7 @@ pins_restore(void)
 #define SWR_ROWS                        50
 #define SWR_COLUMNS                     2
 #define SWR_FRAME_SYNC_HZ               4000
-#define CODEC_TX_ID                     0x000d01170223ull       /* the tree's wcd938x-tx-slave */
+#define CODEC_TX_ID                     (hw->codec_tx_id)       /* redwood: wcd938x-tx-slave; mona: wcd937x-tx-slave */
 #define SWRS_SCP_INT_STATUS_MASK_1      0x41
 
 static bool tx_clocks_taken, master_taken;
@@ -1818,6 +1969,21 @@ hakios_mic_dsp_up(void)
 
 	if (!PE_parse_boot_argn("mic", &level, sizeof(level)) || level == 0) {
 		return;
+	}
+	mic_mona = hakios_adsp_is_mona();
+	if (mic_mona) {
+		hw = &mic_mona_hw;
+		va_macro.phys = hw->va_macro_phys;
+		tx_swr.phys = hw->swr_phys;
+		lpi.phys = hw->lpi_phys;
+		lpi_high.phys = hw->lpi_high_phys;
+		lpi_slew.phys = hw->lpi_slew_phys;
+		say("mic: mona: va_macro %#x, va_swr %#x, lpi %#x (slew %#x), reset gpio%u, codec %#llx\n",
+		    va_macro.phys, tx_swr.phys, lpi.phys, lpi_slew.phys, hw->reset_gpio, hw->codec_tx_id);
+		if (level >= 2) {
+			say("mic: mona: WCD937x + AudioReach capture path is not ported beyond mic=1 yet; running mic=1 survey\n");
+			level = 1;
+		}
 	}
 	level = level > 4 ? 4 : level;
 	PE_parse_boot_argn("mic_secs", &mic_secs, sizeof(mic_secs));

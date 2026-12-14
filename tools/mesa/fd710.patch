@@ -1,0 +1,77 @@
+--- a/src/freedreno/common/freedreno_devices.py	2026-11-26 10:35:48.565124200 -0500
++++ b/src/freedreno/common/freedreno_devices.py	2026-11-26 10:35:49.064856800 -0500
+@@ -1042,6 +1042,74 @@
+         [A6XXRegs.REG_A7XX_GRAS_UNKNOWN_8008, 0x00000000],
+     ]
+ 
++# FD710 (gen7_3_0, chip 0x07010000; SM7435 "parrot", the Moto G Stylus 2025's): an A7XX gen1 part
++# derived from A730 with one CCU and GMEM 512K (the kernel reports it), hbb 15 (KGSL gen7_3_0).
++# Backported from Mesa main; its raw registers given by number, as 25.0's names for them differ.
++a710_magic_regs = dict(
++        TPL1_DBG_ECO_CNTL = 0x01000000,
++        GRAS_DBG_ECO_CNTL = 0x800,
++        SP_CHICKEN_BITS = 0x400,
++        UCHE_CLIENT_PF = 0x00000084,
++        PC_MODE_CNTL = 0x00001f1f,
++        SP_DBG_ECO_CNTL = 0x10000000,
++        RB_DBG_ECO_CNTL = 0x00000000,
++        RB_DBG_ECO_CNTL_blit = 0x00000000,
++        RB_UNKNOWN_8E01 = 0x0,
++        VPC_DBG_ECO_CNTL = 0x02000000,
++        UCHE_UNKNOWN_0E12 = 0x3200000,
++
++        RB_UNKNOWN_8E06 = 0x00080000,
++    )
++
++a710_raw_magic_regs = [
++        [0x0e17, 0x00040004],   # UCHE_CACHE_WAYS
++        [0xb602, 0x00000700],   # TPL1_DBG_ECO_CNTL1
++        [0xae08, 0x00400400],   # SP_CHICKEN_BITS_1
++        [0xae09, 0x00000000],   # SP_CHICKEN_BITS_2
++        [0xae0a, 0x00000000],   # SP_CHICKEN_BITS_3
++        [0x0e10, 0x00000000],
++        [0x0e11, 0x00000000],
++        [0xae6c, 0x00000000],   # SP_HLSQ_DBG_ECO_CNTL
++        [0x9e00, 0x20100000],   # PC_DBG_ECO_CNTL
++        [0x9e24, 0x01fc7f00],
++        [0xa600, 0x00000000],   # VFD_DBG_ECO_CNTL
++        [0xae06, 0x00000000],   # SP_ISDB_CNTL
++        [0xae6a, 0x00000000],
++        [0xae6b, 0x00000080],   # SP_HLSQ_TIMEOUT_THRESHOLD_DP
++        [0xae73, 0x00000000],
++        [0xab02, 0x00000000],   # SP_HLSQ_MODE_CNTL
++        [0xab01, 0x00000001],
++        [0xab22, 0x00000000],
++        [0xb310, 0x00000000],
++        [0x0ce2, 0x00000000],
++        [0x0ce3, 0x00000000],
++        [0x0ce4, 0x00000000],
++        [0x0ce5, 0x00000000],
++        [0x0ce6, 0x00000000],
++        [0x0ce7, 0x00000000],
++        [0x80a7, 0x00000000],   # GRAS_ROTATION_CNTL
++        [0x8e79, 0x00000000],
++        [0x8899, 0x00000000],   # RB_LRZ_CNTL2
++    ]
++
++add_gpus([
++        GPUId(chip_id=0x07010000, name="FD710"), # KGSL, no speedbin data
++        GPUId(chip_id=0xffff07010000, name="FD710"), # Default no-speedbin fallback
++    ], A6xxGPUInfo(
++        CHIP.A7XX,
++        [a7xx_base, a7xx_gen1],
++        num_ccu = 1,
++        tile_align_w = 64,
++        tile_align_h = 32,
++        num_vsc_pipes = 32,
++        cs_shared_mem_size = 32 * 1024,
++        wave_granularity = 2,
++        fibers_per_sp = 128 * 2 * 16,
++        highest_bank_bit = 15,
++        magic_regs = a710_magic_regs,
++        raw_magic_regs = a710_raw_magic_regs,
++    ))
++
+ add_gpus([
+         # These are named as Adreno730v3 or Adreno725v1.
+         GPUId(chip_id=0x07030002, name="FD725"),

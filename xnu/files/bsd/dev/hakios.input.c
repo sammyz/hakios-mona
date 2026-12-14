@@ -13,6 +13,7 @@
 #include <sys/systm.h>
 #include <sys/uio.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 
 #define TOUCH_QUEUE     512             /* records; a power of two */
 
@@ -199,6 +200,37 @@ touch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	return error;
 }
 
+/*
+ * /chosen "hakios-previous-log": the end of the kernel log of the run before this one, which the loader
+ * found still in RAM (a reset that kept the memory: the phone sent to fastboot by reboot_fastboot=1, then
+ * this image booted). Said here line by line as "prev| ...", so rshell's dmesg shows what the kernel was
+ * doing when the phone reset.
+ */
+extern bool hakios_adsp_is_mona(void);
+extern void hakios_persist_log_start(void);     /* osfmk/arm64/loader_return.c */
+
+static void
+previous_log_show(void)
+{
+	DTEntry chosen = NULL;
+	const void *prop = NULL;
+	unsigned int size = 0;
+	const char *p, *end, *nl;
+
+	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess || chosen == NULL ||
+	    SecureDTGetProperty(chosen, "hakios-previous-log", &prop, &size) != kSuccess || prop == NULL || size == 0) {
+		printf("prev| (no log of an earlier run was found in RAM)\n");
+		return;
+	}
+	printf("prev| ===== the last %u bytes of the PREVIOUS run's kernel log, found in RAM by the loader =====\n", size);
+	for (p = (const char *)prop, end = p + size; p < end; p = nl + 1) {
+		for (nl = p; nl < end && *nl != '\n'; nl++) {
+		}
+		printf("prev| %.*s\n", (int)(nl - p), p);
+	}
+	printf("prev| ===== end of the previous run's log =====\n");
+}
+
 static const struct cdevsw touch_cdevsw = {
 	.d_open = touch_open, .d_close = touch_close, .d_read = touch_read, .d_write = touch_write,
 	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
@@ -208,7 +240,13 @@ static const struct cdevsw touch_cdevsw = {
 void
 hakios_input_init(void)
 {
-	int major = cdevsw_add(-1, &touch_cdevsw);
+	int major;
+
+	previous_log_show();
+	if (hakios_adsp_is_mona()) {
+		hakios_persist_log_start();     /* (after the previous run's log was handed over: it is overwritten now) */
+	}
+	major = cdevsw_add(-1, &touch_cdevsw);
 
 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-touch") == NULL) {
 		printf("hakios-touch: cannot create the device\n");
@@ -225,4 +263,5 @@ hakios_input_init(void)
 	hakios_wifi_init();
 	hakios_adsp_init();
 	hakios_mpss_init();
+	hakios_bt_init();
 }

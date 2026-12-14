@@ -61,6 +61,7 @@ uint32_t hakios_gpu_last(void);
 void hakios_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
 void hakios_gpu_report(const char * why);
 void hakios_gpu_stop(void);
+void hakios_gpu_show_stats(void);
 
 void HakiosGPUStart(void);
 void HakiosGPUStop(void);
@@ -169,7 +170,7 @@ struct hakios_show {
 #define GPU_SUBMIT_CMDS         128
 #define GPU_SUBMIT_BOS          8192
 #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
-#define GPU_ASK_AGAIN_US        200             /* while waiting for the core: how long between two looks at how far it is */
+#define GPU_ASK_AGAIN_US        50              /* while waiting for the core: how long between two looks at how far it is (was 200) */
 #define GPU_PUSH_AGAIN_MS       4               /* a surface is pushed out of the cache again for a submission this long after the last */
 
 static IOLock * gGPULock;                       /* around everything that is the GPU's (hakios_gpu_...) */
@@ -1050,6 +1051,7 @@ HakiosGPUUserClient::show(const struct hakios_show * request)
 		ret = kIOReturnVMError;
 	} else {
 		MiniIOMobileFramebufferShow(pixels, request->width, request->height, request->rowBytes);
+		hakios_gpu_show_stats();        /* whether the GPU drew it, over the picture */
 	}
 	IOFreeData(pixels, size);
 	return ret;

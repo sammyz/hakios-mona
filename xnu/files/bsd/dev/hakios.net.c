@@ -31,8 +31,10 @@
 #include <sys/kpi_mbuf.h>
 #include <sys/proc.h>
 #include <sys/hakios.net.h>
+#include <sys/kpi_socket.h>
 #include <sys/sockio.h>
 #include <sys/systm.h>
+#include <netinet/in_var.h>
 
 extern void HakiosWLANStart(const char *interface, const uint8_t *address);  /* iokit/Kernel/hakios.wlan.cpp */
 
@@ -301,10 +303,74 @@ hakios_net_link_state_unit(unsigned unit, bool up)
 	net_link_event(n->ifp, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
 }
 
+/*
+ * Boot-arg wifi_ip=A.B.C.D: when en0's link comes up, the kernel gives it that address itself
+ * (netmask 255.255.255.0), as "ifconfig en0 A.B.C.D/24 up" would -- no DHCP, no configd. A test
+ * of the radio's data path that needs nothing of iOS: the kernel's own stack answers a ping.
+ */
+static bool
+net_parse_ip(const char *text, uint32_t *address)
+{
+	uint32_t value = 0, part = 0, dots = 0, digits = 0;
+
+	for (const char *c = text;; c++) {
+		if (*c >= '0' && *c <= '9') {
+			part = part * 10 + (uint32_t)(*c - '0');
+			if (++digits > 3 || part > 255) {
+				return false;
+			}
+		} else if ((*c == '.' || *c == 0) && digits != 0) {
+			value = value << 8 | part;
+			part = digits = 0;
+			if (*c == 0) {
+				break;
+			}
+			if (++dots > 3) {
+				return false;
+			}
+		} else {
+			return false;
+		}
+	}
+	*address = value;
+	return dots == 3;
+}
+
+static void
+net_static_address(struct net_if *n)
+{
+	char text[20] = "";
+	uint32_t address = 0;
+	struct in_aliasreq request;
+	socket_t so = NULL;
+	errno_t error;
+
+	if (!PE_parse_boot_arg_str("wifi_ip", text, sizeof(text)) || !net_parse_ip(text, &address)) {
+		return;
+	}
+	bzero(&request, sizeof(request));
+	snprintf(request.ifra_name, sizeof(request.ifra_name), "%s%u", ifnet_name(n->ifp), ifnet_unit(n->ifp));
+	request.ifra_addr.sin_len = request.ifra_broadaddr.sin_len = request.ifra_mask.sin_len = sizeof(struct sockaddr_in);
+	request.ifra_addr.sin_family = request.ifra_broadaddr.sin_family = request.ifra_mask.sin_family = AF_INET;
+	request.ifra_addr.sin_addr.s_addr = htonl(address);
+	request.ifra_mask.sin_addr.s_addr = htonl(0xffffff00u);
+	request.ifra_broadaddr.sin_addr.s_addr = htonl(address | 0xffu);
+	ifnet_set_flags(n->ifp, IFF_UP, IFF_UP);
+	error = sock_socket(PF_INET, SOCK_DGRAM, 0, NULL, NULL, &so);
+	if (error == 0) {
+		error = sock_ioctl(so, SIOCAIFADDR, &request);
+		sock_close(so);
+	}
+	printf("net: %s: the address of boot-arg wifi_ip given to it by the kernel (/24): %d\n", request.ifra_name, error);
+}
+
 void
 hakios_net_link_state(bool up)
 {
 	hakios_net_link_state_unit(0, up);
+	if (up && net_if_unit(0) != NULL) {
+		net_static_address(net_if_unit(0));
+	}
 }
 
 /* The interface's own thread: for a link that wants to be asked, and for the minute's line in the log. */

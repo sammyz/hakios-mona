@@ -33,6 +33,25 @@ kern_return_t psci_smp_start_cpu(int cpu);
 void psci_smp_cpu_running(void);
 void psci_smp_cpu_off(void) __dead2;
 void gic_v3_irq_signal(uint32_t phys_id);
+int psci_system_reset(int off);
+extern int (*PE_halt_restart)(unsigned int type);
+}
+
+/*
+ * PEHaltRestart()'s platform hook: a restart asked for (reboot(2)) by PSCI SYSTEM_RESET, a halt by
+ * SYSTEM_OFF. Not a panic's restart: its screen is kept, for reading.
+ */
+static int
+GenericARMPE_halt_restart(unsigned int type)
+{
+	switch (type) {
+	case kPERestartCPU:
+		return psci_system_reset(0);
+	case kPEHaltCPU:
+		return psci_system_reset(1);
+	default:
+		return -1;              /* (sleep, panic sync, etc.: nothing to do here) */
+	}
 }
 
 /*
@@ -216,6 +235,9 @@ GenericARMPE::start(IOService * provider)
 		return false;
 	}
 	IOLog("GenericARMPE: platform \"%s\"\n", provider->getName());
+	if (PE_halt_restart == NULL && !PE_parse_boot_argn("noreset", NULL, 0)) {
+		PE_halt_restart = GenericARMPE_halt_restart;    /* reboot(2), and a panic's restart */
+	}
 
 	/*
 	 * super::start() published the /cpus children as nubs. Attach a CPU driver to each

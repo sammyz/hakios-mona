@@ -65,7 +65,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 index 44274016a4cf..be702e28890d 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -109,6 +109,41 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+@@ -109,6 +109,43 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
  
  bsd/dev/monotonic.c optional monotonic
@@ -104,10 +104,12 @@ index 44274016a4cf..be702e28890d 100644
 +bsd/dev/hakios.wlfw.c		standard
 +bsd/dev/hakios.lx.c		standard
 +bsd/dev/hakios.sta.c		standard
++bsd/dev/hakios.bt.c		standard
++bsd/dev/hakios.bt_ios.c		standard
  bsd/dev/dev_perfmon.c optional config_perfmon
  
  bsd/libkern/crc32.c			standard
-@@ -155,6 +190,14 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+@@ -155,6 +192,14 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
@@ -1725,7 +1727,7 @@ diff --git a/iokit/conf/files b/iokit/conf/files
 index 5fb0a52062e0..c07be8d9e0b0 100644
 --- a/iokit/conf/files
 +++ b/iokit/conf/files
-@@ -79,6 +79,14 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
+@@ -79,6 +79,15 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
  iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
  
  iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
@@ -1733,6 +1735,7 @@ index 5fb0a52062e0..c07be8d9e0b0 100644
 +iokit/Kernel/MiniIOSurface.cpp			optional iokitcpp
 +iokit/Kernel/MiniIOMobileFramebuffer.cpp		optional iokitcpp
 +iokit/Kernel/hakios.gpu.cpp				optional iokitcpp
++iokit/Kernel/hakios.btservice.cpp			optional iokitcpp
 +iokit/Kernel/hakios.wlan.cpp			optional iokitcpp
 +iokit/Kernel/hakios.battery.cpp			optional iokitcpp
 +iokit/Kernel/MiniAppleKeyStore.cpp			optional iokitcpp
@@ -2748,7 +2751,7 @@ index c40d57bcc677..1b7a1fcdfcdf 100644
  osfmk/arm64/bcopy.s standard
  osfmk/arm64/bzero.s standard
  osfmk/arm/caches.c		standard
-@@ -104,3 +104,8 @@ osfmk/arm64/machine_remote_time.c optional config_mach_bridge_recv_time
+@@ -104,3 +104,9 @@ osfmk/arm64/machine_remote_time.c optional config_mach_bridge_recv_time
  osfmk/arm64/corecrypto/sha256_compress_arm64.s	standard
  
  osfmk/arm/counter.c	standard
@@ -2757,6 +2760,7 @@ index c40d57bcc677..1b7a1fcdfcdf 100644
 +osfmk/arm64/user_exception_trace.c	standard
 +osfmk/arm64/gic_v3_irq.c	optional nos_arm_asm
 +osfmk/arm64/psci_smp.c	optional nos_arm_asm
++osfmk/arm64/geni_uart.c	optional nos_arm_asm
 diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
 index 384118e8d7a9..2573d2ebd4e6 100644
 --- a/osfmk/console/video_console.c
@@ -3237,3 +3241,98 @@ index 3ebc295117a3..de101eafc83b 100755
  def find_non_ascii(s):
      for c in s:
          if ord(c) >= 0x80: return True
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -79,6 +79,18 @@
+ 	struct pe_serial_functions *next;
+ };
+ 
++#if defined(BCM2837) && !HIBERNATION
++#include <arm64/geni_uart.h>
++static struct pe_serial_functions geni_serial_functions = {
++	.init = geni_uart_init,
++	.transmit_ready = geni_uart_transmit_ready,
++	.transmit_data = geni_uart_transmit_data,
++	.receive_ready = geni_uart_receive_ready,
++	.receive_data = geni_uart_receive_data,
++	.device = SERIAL_GENI_UART
++};
++#endif
++
+ MARK_AS_HIBERNATE_DATA_CONST_LATE static struct pe_serial_functions* gPESF = NULL;
+ 
+ /**
+@@ -769,10 +781,30 @@
+ 		return 1;
+ 	}
+ 
++#if defined(BCM2837) && !HIBERNATION
++	/* Opt-in contract: absolute native-width reg pair and firmware setup. */
++	uint32_t geni_console = 0;
++	if (PE_parse_boot_argn("geni-console", &geni_console, sizeof(geni_console)) &&
++	    geni_console == 1 &&
++	    SecureDTFindEntry("name", "geni-uart", &entryP) == kSuccess &&
++	    SecureDTGetProperty(entryP, "reg", (void const **)&reg_prop, &prop_size) == kSuccess &&
++	    prop_size == 2 * sizeof(uintptr_t) && reg_prop[0] != 0 &&
++	    (reg_prop[0] & 3) == 0 && reg_prop[1] >= 0x1000 &&
++	    reg_prop[1] <= 0x4000 && reg_prop[0] <= (~(uintptr_t)0) - reg_prop[1]) {
++		vm_offset_t base = ml_io_map(reg_prop[0], reg_prop[1]);
++		if (geni_uart_prepare(base)) {
++			register_serial_functions(&geni_serial_functions);
++		}
++	}
++#endif
++
+ 	soc_base = pe_arm_get_soc_base_phys();
+ 
+ 	if (soc_base == 0) {
+-		return 0;
++		if (gPESF == NULL) {
++			return 0;
++		}
++		goto serial_devices_ready;
+ 	}
+ 
+ 	PE_parse_boot_argn("disable-uart-irq", &disable_uart_irq, sizeof(disable_uart_irq));
+@@ -897,6 +929,7 @@
+ 	}
+ #endif /* APPLE_UART */
+ 
++serial_devices_ready:
+ 	if (gPESF == NULL) {
+ 		return 0;
+ 	}
+diff --git a/pexpert/pexpert/arm/protos.h b/pexpert/pexpert/arm/protos.h
+--- a/pexpert/pexpert/arm/protos.h
++++ b/pexpert/pexpert/arm/protos.h
+@@ -47,7 +47,8 @@
+ 	SERIAL_DOCKCHANNEL=0x2,
+ 	SERIAL_PI3_UART=0x4,
+ 	SERIAL_VMAPPLE_UART=0x8,
+-	SERIAL_DCC_UART=0x10
++	SERIAL_DCC_UART=0x10,
++	SERIAL_GENI_UART=0x20
+ } serial_device_t;
+ 
+ kern_return_t serial_irq_enable(serial_device_t device);
+diff --git a/osfmk/arm64/machine_routines_asm.s b/osfmk/arm64/machine_routines_asm.s
+index 2449334..8d91d52 100644
+--- a/osfmk/arm64/machine_routines_asm.s
++++ b/osfmk/arm64/machine_routines_asm.s
+@@ -59,6 +59,7 @@
+ .macro COPYIO_RECOVER_TABLE_SYM 	sym_name
+ 	.align 3
+ 	.pushsection __TEXT, __copyio_vectors, regular
++	.p2align 3			/* HakiOS: the table itself must be 8-byte aligned; the .align above aligns __text, not this section */
+ 	.private_extern EXT(\sym_name)
+ 	.globl EXT(\sym_name)
+ LEXT(\sym_name)
+@@ -68,6 +69,7 @@ LEXT(\sym_name)
+ .macro COPYIO_RECOVER_RANGE end_addr, recovery_addr = copyio_error
+ 	.align	3
+ 	.pushsection __TEXT, __copyio_vectors, regular
++	.p2align 3			/* HakiOS: the table itself must be 8-byte aligned; the .align above aligns __text, not this section */
+ 	.quad	Lcre_start_\@  - _copyio_recover_table
+ 	.quad	\end_addr      - _copyio_recover_table
+ 	.quad	\recovery_addr - _copyio_recover_table

@@ -258,6 +258,7 @@ struct lx_frame {
 };
 
 static bool lx_link_attached;
+static void lx_counts_start(void);      /* (wifi_counts=1, below) */
 static LCK_MTX_DECLARE(lx_queue_lock, &lx_lock_group);
 static struct lx_frame *lx_queue;
 static uint32_t lx_queue_in, lx_queue_out;      /* frames put in and taken out, counted from the start */
@@ -330,6 +331,9 @@ lx_os_net_attach(const unsigned char *address)
 	lx_link_attached = hakios_net_attach(&lx_link);
 	say("lx: %s\n", lx_link_attached ? "the radio is the link behind en0" : "EN0 HAS A LINK ALREADY: the radio's frames go "
 	    "nowhere");
+	if (lx_link_attached) {
+		lx_counts_start();
+	}
 }
 
 /*
@@ -355,11 +359,44 @@ lx_os_net_link(int up)
 	}
 }
 
+static uint32_t lx_received;           /* frames the radio gave the network stack */
+
 void
 lx_os_net_input(const unsigned char *frame, unsigned long length)
 {
 	if (lx_link_attached && length <= HAKIOS_NET_FRAME_MAX) {
+		lx_received++;
 		hakios_net_input(frame, length);
+	}
+}
+
+/*
+ * Boot-arg wifi_counts=1: every 3 s, the frames iOS has handed the radio to send (TXQ), the frames
+ * the radio has handed iOS (RXF) and those dropped on the way out (DRP), on the GPU driver's big
+ * panel -- for a phone whose log cannot be read: is DHCP being sent, does anything come back.
+ */
+extern void hakios_big_note(unsigned line, const char *label, uint32_t value);
+
+static void
+lx_counts_runs(__unused void *parameter, __unused wait_result_t result)
+{
+	for (;;) {
+		hakios_big_note(8, "TXQ=", lx_queue_in);
+		hakios_big_note(9, "RXF=", lx_received);
+		hakios_big_note(10, "DRP=", (uint32_t)lx_queue_dropped);
+		delay_for_interval(3, NSEC_PER_SEC);
+	}
+}
+
+static void
+lx_counts_start(void)
+{
+	uint32_t on = 0;
+	thread_t thread;
+
+	if (PE_parse_boot_argn("wifi_counts", &on, sizeof(on)) && on &&
+	    kernel_thread_start(lx_counts_runs, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
 	}
 }
 

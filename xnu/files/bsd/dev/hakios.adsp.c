@@ -86,6 +86,7 @@
 #include <mach/vm_param.h>
 #include <vm/memory_types.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #include <sys/errno.h>
 #include <sys/kauth.h>
 #include <sys/stat.h>
@@ -116,6 +117,67 @@ static LCK_GRP_DECLARE(adsp_lock_group, "hakios-adsp");
 #define STEPS                   11
 #define HAKIOS_SOC_BASE        0x00400000ul    /* where the loader says the phone's peripherals begin */
 
+/*
+ * Per-phone hardware table: POCO X5 Pro (redwood, SM7325) vs Moto G Stylus 2025 (mona, SM6475 "parrot").
+ * mona values from device-evidence/live.nodes.json:
+ *   ipcc@ed18000, rsc@17a00000 drv@2 (0x17a20000), reserved-memory/adsp_region@87300000 reg (0x86c00000, 0x02800000),
+ *   remoteproc-adsp@03000000/glink-edge/qcom,gpr (qcom,glink-channels = "adsp_apps", qcom,intents = 0x200 x 20).
+ */
+struct adsp_hw {
+	const char *name;
+	uint32_t ipcc_phys;
+	uint32_t rsc_phys;
+	uint32_t adsp_memory_phys;
+	uint32_t adsp_memory_size;
+	const char *audio_channel;
+	bool audio_is_gpr;
+	uint32_t audio_intents[3][2];
+};
+
+static const struct adsp_hw adsp_redwood = {
+	.name = "redwood",
+	.ipcc_phys = 0x00408000u,
+	.rsc_phys = 0x18220000u,
+	.adsp_memory_phys = 0x86700000u,
+	.adsp_memory_size = 0x04000000u,
+	.audio_channel = "apr_audio_svc",
+	.audio_is_gpr = false,
+	.audio_intents = { { 0x200, 8 }, { 0x1000, 4 }, { 0x2000, 2 } },
+};
+
+static const struct adsp_hw adsp_mona_hw = {
+	.name = "mona",
+	.ipcc_phys = 0x0ed18000u,
+	.rsc_phys = 0x17a20000u,
+	.adsp_memory_phys = 0x86c00000u,
+	.adsp_memory_size = 0x02800000u,
+	.audio_channel = "adsp_apps",
+	.audio_is_gpr = true,
+	.audio_intents = { { 0x200, 20 }, { 0, 0 }, { 0, 0 } },
+};
+
+static const struct adsp_hw *hw = &adsp_redwood;
+static bool adsp_mona;
+
+static bool
+adsp_is_mona(void)
+{
+	DTEntry entry = NULL;
+	const void *prop = NULL;
+	unsigned int size = 0;
+
+	return SecureDTLookupEntry(NULL, "/arm-io", &entry) == kSuccess && entry != NULL &&
+	       SecureDTGetProperty(entry, "device_type", &prop, &size) == kSuccess && prop != NULL && size >= 5 &&
+	       strncmp((const char *)prop, "mona", 4) == 0 && ((const char *)prop)[4] == '\0';
+}
+
+bool hakios_adsp_is_mona(void);
+bool
+hakios_adsp_is_mona(void)
+{
+	return adsp_is_mona();
+}
+
 static uint32_t last_step, pause_ms = 2200, listen_seconds = 3;
 static uint32_t step;                   /* the one being performed */
 static uint32_t new_from;               /* the first of the steps that have not been seen to work: they wait */
@@ -127,6 +189,7 @@ static bool leaving;                    /* on the way back to the loader after a
  * with adsp=1 only the few that say how it went (tell()), the rest to the kernel's own log.
  */
 extern void loader_log_putc(char c);
+extern void loader_log_line(const char *line);   /* one lock and one interrupt mask a line, not a character (build/agy-spk-crash) */
 
 static LCK_MTX_DECLARE(say_lock, &adsp_lock_group);
 static bool quiet;
@@ -142,9 +205,7 @@ say_line(const char *line, bool aloud)
 	}
 	lck_mtx_lock(&say_lock);
 	if (!quiet || aloud) {
-		for (const char *c = line; *c != 0; c++) {
-			loader_log_putc(*c);
-		}
+		loader_log_line(line);
 	}
 	printf("%s", line);
 	lck_mtx_unlock(&say_lock);
@@ -882,6 +943,8 @@ rails(uint32_t level)
 {
 	static const char *const names[2] = { "lcx.lvl", "lmx.lvl" };
 	uint32_t addresses[2] = { 0, 0 }, values[2] = { 0, 0 }, done = 0;
+	uint32_t rsc_id, off_wait, off_ctrl, off_status, off_cmd_en, off_msgid, off_addr, off_data, off_cmd_status, cmd_stride;
+	bool v3;
 	uint64_t began;
 
 	for (unsigned r = 0; r < 2; r++) {
@@ -898,29 +961,42 @@ rails(uint32_t level)
 	}
 	need(&rsc);
 	lck_mtx_lock(&hakios_rsc_lock);
+	rsc_id = rd(rsc.base);
+	v3 = ((rsc_id >> 16) & 0xff) >= 3;
+	off_wait = v3 ? 0x20 : TCS_WAIT_FOR_DONE;
+	off_ctrl = v3 ? 0x24 : TCS_CONTROL;
+	off_status = v3 ? 0x28 : TCS_STATUS;
+	off_cmd_en = v3 ? 0x2c : TCS_ENABLED;
+	off_msgid = v3 ? 0x34 : 0x30;
+	off_addr = v3 ? 0x38 : 0x34;
+	off_data = v3 ? 0x3c : 0x38;
+	off_cmd_status = v3 ? 0x40 : 0x3c;
+	cmd_stride = v3 ? 24 : 20;
 	/* (the boot loader leaves the trigger set after its last request, done: idle is what the status says) */
-	if (rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_STATUS) == 0) {
-		printf("adsp: %u: TCS %u of the sequencer is busy (status %#x, control %#x): the rails are not asked\n", step, RPMH_TCS,
-		    rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_STATUS), rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL));
+	if (rd(rsc.base + RSC_TCS(RPMH_TCS) + off_status) == 0) {
+		printf("adsp: %u: TCS %u of the sequencer (v%u.%u) is busy (status %#x, control %#x): the rails are not asked\n", step,
+		    RPMH_TCS, (rsc_id >> 16) & 0xff, (rsc_id >> 8) & 0xff, rd(rsc.base + RSC_TCS(RPMH_TCS) + off_status),
+		    rd(rsc.base + RSC_TCS(RPMH_TCS) + off_ctrl));
 		lck_mtx_unlock(&hakios_rsc_lock);
 		return false;
 	}
-	printf("adsp: %u: about to ask RPMh, through TCS %u, for lcx.lvl (%#x) = %u and lmx.lvl (%#x) = %u (level %u%s)\n", step,
-	    RPMH_TCS, addresses[0], values[0], addresses[1], values[1], level, level == 0 ? ": given back" : "");
+	printf("adsp: %u: about to ask RPMh (RSC v%u.%u at %#x), through TCS %u, for lcx.lvl (%#x) = %u and lmx.lvl (%#x) = %u "
+	    "(level %u%s)\n", step, (rsc_id >> 16) & 0xff, (rsc_id >> 8) & 0xff, rsc.phys, RPMH_TCS, addresses[0], values[0],
+	    addresses[1], values[1], level, level == 0 ? ": given back" : "");
 	snprintf(last_write, sizeof(last_write), "step %u asked RPMh for the audio DSP's rails at level %u", step, level);
 	hold();
 	wr(rsc.base + RSC_IRQ_CLEAR, 1u << RPMH_TCS);
 	for (unsigned r = 0; r < 2; r++) {
-		wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(r), MSGID_WRITE_WAITED);
-		wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(r) + 4, addresses[r]);
-		wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(r) + 8, values[r]);
+		wr(rsc.base + RSC_TCS(RPMH_TCS) + off_msgid + cmd_stride * r, MSGID_WRITE_WAITED);
+		wr(rsc.base + RSC_TCS(RPMH_TCS) + off_addr + cmd_stride * r, addresses[r]);
+		wr(rsc.base + RSC_TCS(RPMH_TCS) + off_data + cmd_stride * r, values[r]);
 	}
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_WAIT_FOR_DONE, 3);
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_ENABLED, 3);
+	wr(rsc.base + RSC_TCS(RPMH_TCS) + off_wait, 3);
+	wr(rsc.base + RSC_TCS(RPMH_TCS) + off_cmd_en, 3);
 	settle();
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL, rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL) & ~TCS_TRIGGER);
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL, rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL) | TCS_ACTIVE_MODE);
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL, rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL) | TCS_TRIGGER);
+	wr(rsc.base + RSC_TCS(RPMH_TCS) + off_ctrl, rd(rsc.base + RSC_TCS(RPMH_TCS) + off_ctrl) & ~TCS_TRIGGER);
+	wr(rsc.base + RSC_TCS(RPMH_TCS) + off_ctrl, rd(rsc.base + RSC_TCS(RPMH_TCS) + off_ctrl) | TCS_ACTIVE_MODE);
+	wr(rsc.base + RSC_TCS(RPMH_TCS) + off_ctrl, rd(rsc.base + RSC_TCS(RPMH_TCS) + off_ctrl) | TCS_TRIGGER);
 	began = now_us();
 	while (now_us() - began < 100000) {
 		done = rd(rsc.base + RSC_IRQ_STATUS) & (1u << RPMH_TCS);
@@ -930,11 +1006,11 @@ rails(uint32_t level)
 		sleep_us(50);
 	}
 	printf("adsp: %u: RPMh %s after %llu us; the commands' status %#x %#x, the TCS's %#x\n", step, done ? "HAS DONE IT" :
-	    "HAS NOT SAID DONE", now_us() - began, rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(0) + 12),
-	    rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_COMMAND(1) + 12), rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_STATUS));
+	    "HAS NOT SAID DONE", now_us() - began, rd(rsc.base + RSC_TCS(RPMH_TCS) + off_cmd_status),
+	    rd(rsc.base + RSC_TCS(RPMH_TCS) + off_cmd_status + cmd_stride), rd(rsc.base + RSC_TCS(RPMH_TCS) + off_status));
 	wr(rsc.base + RSC_IRQ_CLEAR, 1u << RPMH_TCS);
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL, rd(rsc.base + RSC_TCS(RPMH_TCS) + TCS_CONTROL) & ~(TCS_TRIGGER | TCS_ACTIVE_MODE));
-	wr(rsc.base + RSC_TCS(RPMH_TCS) + TCS_ENABLED, 0);
+	wr(rsc.base + RSC_TCS(RPMH_TCS) + off_ctrl, rd(rsc.base + RSC_TCS(RPMH_TCS) + off_ctrl) & ~(TCS_TRIGGER | TCS_ACTIVE_MODE));
+	wr(rsc.base + RSC_TCS(RPMH_TCS) + off_cmd_en, 0);
 	lck_mtx_unlock(&hakios_rsc_lock);
 	return done != 0;
 }
@@ -965,9 +1041,9 @@ step_survey(void)
 
 /* ---- step 2: the firmware -------------------------------------------------------------------------- */
 
-#define ADSP_MEMORY             0x86700000u     /* dt: reserved-memory adsp@86700000, memory-region of qcom,lpass@3700000 */
-#define ADSP_MEMORY_SIZE        0x04000000u
-#define PAS_ADSP                1               /* dt: qcom,pas-id */
+#define ADSP_MEMORY             (hw->adsp_memory_phys)
+#define ADSP_MEMORY_SIZE        (hw->adsp_memory_size)
+#define PAS_ADSP                1               /* dt: qcom,pas-id (redwood & mona) */
 
 
 /*
@@ -1023,6 +1099,20 @@ static bool from_root;                  /* the image is in memory of ours (root_
 const uint8_t *
 hakios_adsp_fw_file(const char *name, uint64_t *size)
 {
+	/* the small image's fw/ first (ADSP=1 puts aw882xx_acf.bin there), copied: the caller frees it (hakios_adsp_fw_free) */
+	extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+	uint64_t length = 0;
+	const uint8_t *in_image = hakios_image_file("fw", name, &length, NULL);
+
+	if (in_image != NULL && length != 0) {
+		uint8_t *copy = kalloc_data(length, Z_WAITOK);
+
+		if (copy != NULL) {
+			memcpy(copy, in_image, length);
+			*size = length;
+			return copy;
+		}
+	}
 	return root_file(name, size);
 }
 
@@ -1061,6 +1151,7 @@ image_file(const char *name, uint64_t *size)
 
 
 #define MDT_HASH(flags)         (((flags) >> 24 & 7) == 2)
+#define MDT_RELOCATABLE(flags)  (((flags) & (1u << 27)) != 0)
 #define MAX_SEGMENTS            48
 
 struct elf_segment {
@@ -1108,7 +1199,8 @@ step_firmware(void)
 	struct elf_segment segment;
 	const uint8_t *header;
 	uint64_t size = 0, files = 0;
-	uint32_t count, hashes = 0, lowest = ~0u, highest = 0;
+	uint32_t count, hashes = 0, lowest = ~0u, highest = 0, reloc_base, span;
+	bool has_reloc = false, has_fixed = false;
 
 	announce("find the audio DSP's image in the small image or on the root, and check it against its own header");
 	image_forget();
@@ -1125,9 +1217,8 @@ step_firmware(void)
 		    header[1], header[2], header[3], count, size);
 		goto fail;
 	}
+	/* Pass 1: find the ELF span and whether segments are relocatable (mona: QCOM_MDT_RELOCATABLE 0x08000000). */
 	for (uint32_t i = 0; i < count; i++) {
-		char name[16];
-
 		memcpy(&segment, header + 52 + 32 * i, sizeof(segment));
 		if (MDT_HASH(segment.flags)) {
 			hashes = segment.file_size;
@@ -1135,13 +1226,39 @@ step_firmware(void)
 		if (segment.type != 1 || MDT_HASH(segment.flags) || segment.memory_size == 0) {
 			continue;
 		}
-		if (segment.paddr < ADSP_MEMORY || segment.file_size > segment.memory_size ||
-		    (uint64_t)segment.paddr + segment.memory_size > (uint64_t)ADSP_MEMORY + ADSP_MEMORY_SIZE) {
-			printf("adsp: %u: segment %u (%#x, %#x bytes) is not within the DSP's memory\n", step, i, segment.paddr,
-			    segment.memory_size);
+		if (segment.file_size > segment.memory_size || (uint64_t)segment.paddr + segment.memory_size < segment.paddr) {
+			printf("adsp: %u: segment %u (%#x, %#x bytes) has invalid sizes\n", step, i, segment.paddr, segment.memory_size);
 			goto fail;
 		}
-		image.segment[image.segments].at = segment.paddr - ADSP_MEMORY;
+		if (MDT_RELOCATABLE(segment.flags)) {
+			has_reloc = true;
+		} else {
+			has_fixed = true;
+		}
+		lowest = segment.paddr < lowest ? segment.paddr : lowest;
+		highest = segment.paddr + segment.memory_size > highest ? segment.paddr + segment.memory_size : highest;
+	}
+	if (lowest == ~0u || highest <= lowest || (has_reloc && has_fixed) || 52 + 32 * count + (uint64_t)hashes != size) {
+		printf("adsp: %u: unusable ELF layout (lowest %#x, highest %#x, reloc %u/%u, size %llu vs %u+%u)\n", step, lowest,
+		    highest, has_reloc, has_fixed, size, 52 + 32 * count, hashes);
+		goto fail;
+	}
+	reloc_base = has_reloc ? lowest : ADSP_MEMORY;
+	span = ((highest + 0xfffu) & ~0xfffu) - reloc_base;
+	if ((!has_reloc && lowest != ADSP_MEMORY) || (has_reloc && (lowest & 0xfffu) != 0) || span > ADSP_MEMORY_SIZE) {
+		printf("adsp: %u: not what TrustZone takes: lowest %#x (expected %#x, reloc %u), span %#x vs %#x bytes\n", step,
+		    lowest, ADSP_MEMORY, has_reloc, span, ADSP_MEMORY_SIZE);
+		goto fail;
+	}
+	/* Pass 2: load segments at offset (segment.paddr - reloc_base) inside ADSP_MEMORY. */
+	for (uint32_t i = 0; i < count; i++) {
+		char name[16];
+
+		memcpy(&segment, header + 52 + 32 * i, sizeof(segment));
+		if (segment.type != 1 || MDT_HASH(segment.flags) || segment.memory_size == 0) {
+			continue;
+		}
+		image.segment[image.segments].at = segment.paddr - reloc_base;
 		image.segment[image.segments].file_size = segment.file_size;
 		image.segment[image.segments].memory_size = segment.memory_size;
 		image.segment[image.segments].file = NULL;
@@ -1160,21 +1277,18 @@ step_firmware(void)
 			}
 			files += file_size;
 		}
-		lowest = segment.paddr < lowest ? segment.paddr : lowest;
-		highest = segment.paddr + segment.memory_size > highest ? segment.paddr + segment.memory_size : highest;
 		image.segments++;
 	}
-	if (image.segments == 0 || lowest != ADSP_MEMORY || 52 + 32 * count + (uint64_t)hashes != size) {
-		printf("adsp: %u: not what TrustZone takes: %u segments to load, the lowest at %#x; the header file has %llu bytes, "
-		    "the header %u and the hashes %u\n", step, image.segments, lowest, size, 52 + 32 * count, hashes);
+	if (image.segments == 0) {
 		goto fail;
 	}
 	image.header = header;
 	image.header_size = size;
-	image.size = ((highest + 0xfff) & ~0xfffu) - ADSP_MEMORY;
-	printf("adsp: %u: the image is whole (%s): a header of %llu bytes (%u of hashes), %u segments, %llu bytes of files, %#x "
-	    "bytes of the DSP's %#x from %#x\n", step, from_root ? "from /fw on the root" : "from the small image", size, hashes,
-	    image.segments, files, image.size, ADSP_MEMORY_SIZE, ADSP_MEMORY);
+	image.size = span;
+	printf("adsp: %u: the image is whole (%s, %s): a header of %llu bytes (%u of hashes), %u segments, %llu bytes of files, "
+	    "%#x bytes (%#x..%#x relocated to %#x/%#x)\n", step, from_root ? "from /fw on the root" : "from the small image",
+	    has_reloc ? "relocatable" : "fixed", size, hashes, image.segments, files, image.size, lowest, highest, ADSP_MEMORY,
+	    ADSP_MEMORY_SIZE);
 	return true;
 fail:
 	image_forget();
@@ -1454,8 +1568,8 @@ step_image(void)
 	if (image.segments == 0) {
 		return false;
 	}
-	announce("put the image's segments into the audio DSP's memory (0x86700000, 64 MB: memory of nobody's until TrustZone "
-	    "starts the DSP), with zeroes where a segment is longer than its file, and read them back");
+	announce("put the image's segments into the audio DSP's reserved memory, with zeroes where a segment is longer than its "
+	    "file, and read them back");
 	dsp_memory = (volatile uint64_t *)ml_io_map_unmappable(ADSP_MEMORY, ADSP_MEMORY_SIZE, VM_WIMG_WCOMB);
 	snprintf(last_write, sizeof(last_write), "step %u wrote the image at %#x", step, ADSP_MEMORY);
 	for (unsigned s = 0; s < image.segments; s++) {
@@ -2468,6 +2582,181 @@ static hakios_apr_events_t apr_events; /* the sound's (hakios.sound.c): what nob
 static hakios_apr_events_t apr_events_second;  /* the microphones' (hakios.mic.c) */
 static LCK_MTX_DECLARE(apr_lock, &adsp_lock_group);     /* one question at a time */
 
+/* ---- GPR: Generic Packet Router, on mona's channel "adsp_apps" (SPF / AudioReach) ------------------------- */
+
+/*
+ * mona's ADSP runs AudioReach/SPF instead of APR: GLINK channel "adsp_apps" carries GPR packets
+ * (Linux: include/linux/soc/qcom/apr.h struct gpr_hdr, drivers/soc/qcom/apr.c, sound/soc/qcom/qdsp6/q6apm.c).
+ * Domains: ADSP = 2, APPS = 3. Static services: APM = 1, PRM = 2, AMDB = 3, VCPM = 4.
+ */
+#define GPR_DOMAIN_ADSP                 2u
+#define GPR_DOMAIN_APPS                 3u
+#define GPR_APM_MODULE_IID              1u
+#define GPR_PRM_MODULE_IID              2u
+#define GPR_PKT_HEADER_WORDS            6u
+#define APM_CMD_GET_SPF_STATE           0x01001021u
+#define APM_CMD_RSP_GET_SPF_STATE       0x02001007u
+
+struct gpr_header {
+	uint32_t ver_hdr_size;          /* [3:0] version (0), [7:4] hdr_size in words (6), [31:8] pkt_size */
+	uint32_t domains;               /* [7:0] dest_domain, [15:8] src_domain, [31:16] reserved */
+	uint32_t src_port, dest_port;
+	uint32_t token, opcode;
+};
+
+typedef bool (*hakios_gpr_events_t)(uint32_t src_port, uint32_t dest_port, uint32_t opcode, uint32_t token,
+    const uint32_t *words, uint32_t bytes);
+
+static hakios_gpr_events_t gpr_events, gpr_events_second;
+
+static void
+gpr_input(const uint8_t *data, uint32_t length)
+{
+	struct gpr_header header;
+	uint32_t header_length, pkt_size, payload;
+
+	if (length < sizeof(header)) {
+		printf("adsp: gpr: %u bytes, no GPR packet\n", length);
+		return;
+	}
+	memcpy(&header, data, sizeof(header));
+	header_length = ((header.ver_hdr_size >> 4) & 0xfu) * 4u;
+	pkt_size = (header.ver_hdr_size >> 8) & 0xffffffu;
+	if (header_length < sizeof(header) || header_length > length || pkt_size > length || pkt_size < header_length) {
+		printf("adsp: gpr: bad header (%u bytes, pkt %u, len %u): dropped\n", header_length, pkt_size, length);
+		return;
+	}
+	payload = pkt_size - header_length;
+	apr_in++;
+	if (header.token != apr_waited_for || apr_waited_for == 0) {
+		uint32_t words[64];
+		uint32_t copy = payload < sizeof(words) ? payload : (uint32_t)sizeof(words);
+		hakios_gpr_events_t ev = gpr_events;
+
+		bzero(words, sizeof(words));
+		if (copy != 0) {
+			memcpy(words, data + header_length, copy);
+		}
+		if (ev != NULL && ev(header.src_port, header.dest_port, header.opcode, header.token, words, copy)) {
+			return;
+		}
+		ev = gpr_events_second;
+		if (ev != NULL && ev(header.src_port, header.dest_port, header.opcode, header.token, words, copy)) {
+			return;
+		}
+	}
+	if (apr_in <= 40) {
+		uint32_t w[4] = { 0, 0, 0, 0 };
+
+		if (payload != 0) {
+			memcpy(w, data + header_length, payload < sizeof(w) ? payload : sizeof(w));
+		}
+		printf("adsp: gpr: < from port %#x (dom %u) to %#x (dom %u): opcode %#x, token %u, %u bytes: %#x %#x %#x %#x\n",
+		    header.src_port, (header.domains >> 8) & 0xffu, header.dest_port, header.domains & 0xffu, header.opcode,
+		    header.token, payload, w[0], w[1], w[2], w[3]);
+	}
+	/* a packet nobody took that is not the answer being waited for must not take that answer's place
+	 * (it was written over the waited-for one if it came between the two: build/agy-spk-crash/REPORT.md) */
+	if (apr_waited_for != 0 && header.token != apr_waited_for) {
+		return;
+	}
+	bzero(apr_answer.words, sizeof(apr_answer.words));
+	if (payload != 0) {
+		memcpy(apr_answer.words, data + header_length,
+		    payload < sizeof(apr_answer.words) ? payload : sizeof(apr_answer.words));
+	}
+	apr_answer.length = payload;
+	apr_answer.opcode = header.opcode;
+	apr_answer.token = header.token;
+	os_atomic_thread_fence(release);
+	apr_answer.there = true;
+}
+
+bool hakios_adsp_gpr(uint32_t src_port, uint32_t dest_port, uint32_t token, uint32_t opcode, const void *payload,
+    uint32_t length, uint32_t ms, struct hakios_apr_answer *answer);
+void hakios_adsp_gpr_events(hakios_gpr_events_t handler);
+void hakios_adsp_gpr_events_second(hakios_gpr_events_t handler);
+
+bool
+hakios_adsp_gpr(uint32_t src_port, uint32_t dest_port, uint32_t token, uint32_t opcode, const void *payload, uint32_t length,
+    uint32_t ms, struct hakios_apr_answer *answer)
+{
+	uint8_t *packet;
+	struct gpr_header *header;
+	uint32_t total = (uint32_t)sizeof(*header) + length;
+	bool answered = false;
+	int error;
+
+	if (!hw->audio_is_gpr || length > 2048 || !glink.channel[CHANNEL_APR].open) {
+		return false;
+	}
+	packet = kalloc_data(total, Z_WAITOK | Z_ZERO);
+	if (packet == NULL) {
+		return false;
+	}
+	header = (struct gpr_header *)packet;
+	header->ver_hdr_size = (GPR_PKT_HEADER_WORDS << 4) | ((total & 0xffffffu) << 8);
+	header->domains = GPR_DOMAIN_ADSP | (GPR_DOMAIN_APPS << 8);
+	header->src_port = src_port;
+	header->dest_port = dest_port;
+	header->opcode = opcode;
+	if (length != 0 && payload != NULL) {
+		memcpy(packet + sizeof(*header), payload, length);
+	}
+	if (ms == 0) {
+		header->token = token;
+		error = glink_send(&glink.channel[CHANNEL_APR], packet, total);
+		kfree_data(packet, total);
+		apr_out += error == 0;
+		return error == 0;
+	}
+	lck_mtx_lock(&apr_lock);
+	if (token == 0) {
+		token = apr_next_token++;
+		if (apr_next_token >= 0x01000000u) {
+			apr_next_token = 1;
+		}
+	}
+	header->token = token;
+	apr_answer.there = false;
+	apr_waited_for = token;
+	error = glink_send(&glink.channel[CHANNEL_APR], packet, total);
+	kfree_data(packet, total);
+	if (error != 0) {
+		printf("adsp: gpr: > opcode %#x to port %#x: NOT SENT (%d)\n", opcode, dest_port, error);
+	} else {
+		apr_out++;
+		for (uint32_t waited = 0; waited < ms && !answered; waited++) {
+			if (apr_answer.there && apr_answer.token == token) {
+				answered = true;
+				if (answer != NULL) {
+					answer->opcode = apr_answer.opcode;
+					answer->token = apr_answer.token;
+					answer->length = apr_answer.length;
+					memcpy(answer->words, apr_answer.words, sizeof(answer->words));
+				}
+				break;
+			}
+			sleep_ms(1);
+		}
+	}
+	apr_waited_for = 0;
+	lck_mtx_unlock(&apr_lock);
+	return answered;
+}
+
+void
+hakios_adsp_gpr_events(hakios_gpr_events_t handler)
+{
+	gpr_events = handler;
+}
+
+void
+hakios_adsp_gpr_events_second(hakios_gpr_events_t handler)
+{
+	gpr_events_second = handler;
+}
+
 /* A packet from the DSP's audio services. From the link's thread. */
 static void
 apr_input(const uint8_t *data, uint32_t length)
@@ -2887,6 +3176,8 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 				qrtr_input(packet->data, packet->length);
 			} else if (from == CHANNEL_PMIC) {
 				battmgr_input(packet->data, packet->length);
+			} else if (hw->audio_is_gpr) {
+				gpr_input(packet->data, packet->length);
 			} else {
 				apr_input(packet->data, packet->length);
 			}
@@ -3011,10 +3302,11 @@ step_link(void)
 		sleep_ms(1);
 	}
 	sleep_ms(50);
-	printf("adsp: %u: %llu ms after our version: versions %s (features %#x); the channel \"IPCRTR\" is %s, \"apr_audio_svc\" %s; "
+	printf("adsp: %u: %llu ms after our version: versions %s (features %#x); the channel \"IPCRTR\" is %s, \"%s\" %s; "
 	    "the DSP also opened \"%s\" \"%s\" \"%s\" \"%s\"\n", step, (now_us() - began) / 1000, glink.agreed ? "agreed" :
 	    "NOT AGREED", glink.features, glink.channel[CHANNEL_QRTR].open ? "OPEN" : "NOT OPEN",
-	    glink.channel[CHANNEL_APR].open ? "OPEN" : "NOT OPEN", glink.others[0], glink.others[1], glink.others[2], glink.others[3]);
+	    glink.channel[CHANNEL_APR].name, glink.channel[CHANNEL_APR].open ? "OPEN" : "NOT OPEN", glink.others[0],
+	    glink.others[1], glink.others[2], glink.others[3]);
 	return glink.channel[CHANNEL_QRTR].open;
 }
 
@@ -3051,14 +3343,34 @@ step_apr(void)
 	uint64_t began = now_us();
 
 	PE_parse_boot_argn("adsp_apr_wait", &wait_seconds, sizeof(wait_seconds));
-	announce("ask the audio DSP's core service over APR whether the audio services are up (again and again, as Android "
-	    "does), then which services it has");
+	announce("ask the audio DSP's core service whether the audio services are up (again and again, as Android does)");
 	for (unsigned ms = 0; ms < 3000 && !glink.channel[CHANNEL_APR].open; ms++) {
 		sleep_ms(1);
 	}
 	if (!glink.channel[CHANNEL_APR].open) {
-		printf("adsp: %u: the channel \"apr_audio_svc\" is not open: the DSP has not opened it\n", step);
+		printf("adsp: %u: the channel \"%s\" is not open: the DSP has not opened it\n", step, glink.channel[CHANNEL_APR].name);
 		return false;
+	}
+	if (hw->audio_is_gpr) {
+		/* mona (AudioReach/SPF): APM_CMD_GET_SPF_STATE over GPR (q6apm.c:149) carries an empty 16-byte apm_cmd_header. */
+		struct { uint32_t payload_address_lsw, payload_address_msw, mem_map_handle, payload_size; } apm_hdr = { 0, 0, 0, 0 };
+
+		while (now_us() - began < wait_seconds * 1000000ull) {
+			asked++;
+			if (hakios_adsp_gpr(GPR_APM_MODULE_IID, GPR_APM_MODULE_IID, 0, APM_CMD_GET_SPF_STATE, &apm_hdr,
+			    sizeof(apm_hdr), 500, NULL) && apr_answer.opcode == APM_CMD_RSP_GET_SPF_STATE) {
+				state = apr_answer.words[0];
+				if (state == 1) {
+					break;
+				}
+			}
+			sleep_ms(200);
+		}
+		audio_up = state == 1;
+		printf("adsp: %u: %s (SPF/GPR) after %llu ms and %u questions (the last answer: opcode %#x, %u bytes, %#x)\n",
+		    step, state == 1 ? "THE AUDIO SERVICES ARE UP" : "THE AUDIO SERVICES DO NOT SAY THEY ARE UP",
+		    (now_us() - began) / 1000, asked, apr_answer.opcode, apr_answer.length, apr_answer.words[0]);
+		return state == 1;
 	}
 	while (now_us() - began < wait_seconds * 1000000ull) {
 		asked++;
@@ -3183,8 +3495,9 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 		services += qrtr_servers[i].there;
 	}
 	if (step == STEPS && dsp_started) {
-		tell("adsp: THE AUDIO DSP IS UP AND LINKED, its audio services up (APR), %llu ms after the kernel began on it (the "
-		    "root's waited for included): node %u, %u services; it stays on\n", (now_us() - began) / 1000, qrtr_peer, services);
+		tell("adsp: THE AUDIO DSP IS UP AND LINKED, its audio services up (%s), %llu ms after the kernel began on it (the "
+		    "root's waited for included): node %u, %u services; it stays on\n", hw->audio_is_gpr ? "GPR" : "APR",
+		    (now_us() - began) / 1000, qrtr_peer, services);
 		hakios_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, hakios.sound.c) */
 		hakios_mic_dsp_up();           /* (boot-arg mic=N: the microphones' path, hakios.mic.c) */
 		battmgr_start();                /* (how the battery is, from the DSP; battmgr=0: not asked) */
@@ -3206,7 +3519,19 @@ hakios_adsp_init(void)
 	if (last_step == 0 && (!PE_parse_boot_argn("adsp", &on, sizeof(on)) || on != 1)) {
 		return;
 	}
-	if (pe_arm_get_soc_base_phys() != HAKIOS_SOC_BASE) {
+	adsp_mona = adsp_is_mona();
+	if (adsp_mona) {
+		hw = &adsp_mona_hw;
+		ipcc.phys = hw->ipcc_phys;
+		rsc.phys = hw->rsc_phys;
+		glink.channel[CHANNEL_APR].name = hw->audio_channel;
+		for (unsigned i = 0; i < 3; i++) {
+			glink.channel[CHANNEL_APR].intents[i].size = hw->audio_intents[i][0];
+			glink.channel[CHANNEL_APR].intents[i].count = hw->audio_intents[i][1];
+		}
+		printf("adsp: mona: IPCC %#x, RPMh DRV %#x, memory %#x (%#x bytes), channel \"%s\" (GPR)\n", ipcc.phys, rsc.phys,
+		    hw->adsp_memory_phys, hw->adsp_memory_size, hw->audio_channel);
+	} else if (pe_arm_get_soc_base_phys() != HAKIOS_SOC_BASE) {
 		printf("adsp: adsp=1 and adsp_step=N are for the phone's audio DSP, and this is not the phone\n");
 		return;
 	}

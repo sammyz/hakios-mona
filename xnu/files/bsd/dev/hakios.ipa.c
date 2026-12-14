@@ -40,6 +40,7 @@
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
 #include <sys/hakios.ipa.h>
@@ -53,11 +54,25 @@ static LCK_MTX_DECLARE(ipa_lock, &ipa_lock_group);
 
 /* ---- the registers ---------------------------------------------------------------------------- */
 
-#define IPA_REGS_PHYS           0x01e40000ull
-#define IPA_REGS_SIZE           0x1000
-#define GSI_PHYS                0x01e04000ull
-#define GSI_FROM                0xc000          /* what is used of the GSI's registers: from the inter-EE masks (0xc020) to the scratch (0x12400) */
-#define GSI_SIZE                0x7000
+static bool ipa_mona;                   /* true on Moto G Stylus 2025 ("mona" / SM6475 parrot: IPA v5.x) */
+
+static bool
+ipa_is_mona(void)
+{
+	DTEntry entry = NULL;
+	const void *prop = NULL;
+	unsigned int size = 0;
+
+	return SecureDTLookupEntry(NULL, "/arm-io", &entry) == kSuccess && entry != NULL &&
+	       SecureDTGetProperty(entry, "device_type", &prop, &size) == kSuccess && prop != NULL && size >= 5 &&
+	       strncmp((const char *)prop, "mona", 4) == 0 && ((const char *)prop)[4] == '\0';
+}
+
+#define IPA_REGS_PHYS           (ipa_mona ? 0x03f40000ull : 0x01e40000ull)
+#define IPA_REGS_SIZE           (ipa_mona ? 0x2000 : 0x1000) /* ep 23 at 0x1008 + 0x80*23 = 0x1b88 */
+#define GSI_PHYS                (ipa_mona ? 0x03e04000ull : 0x01e04000ull)
+#define GSI_FROM                0xc000          /* inter-EE masks (0xc01c/0xc020) through scratch (0x25400/0x12400) */
+#define GSI_SIZE                (ipa_mona ? 0x1a000 : 0x7000)
 
 static vm_offset_t ipa_regs, gsi_regs;         /* gsi_regs maps GSI_PHYS + GSI_FROM */
 
@@ -87,38 +102,38 @@ gsi_wr(uint32_t offset, uint32_t value)
 	__asm__ volatile ("dsb sy" ::: "memory");
 }
 
-/* The GSI's registers for our execution environment (EE 0; another EE's are 0x4000 further) */
-#define CH_CNTXT(c, n)          (0xf000 + 0x80 * (c) + 4 * (n))        /* n 0..3: type/dir/event ring/state, length, address */
-#define CH_QOS(c)               (0xf05c + 0x80 * (c))
-#define CH_SCRATCH(c, n)        (0xf060 + 0x80 * (c) + 4 * (n))
-#define EV_CNTXT(e, n)          (0x10000 + 0x80 * (e) + 4 * (n))       /* n 0..13: type/state, length, address, read/write pointers, moderation, MSI */
-#define CH_DOORBELL(c)          (0x11000 + 8 * (c))
-#define EV_DOORBELL(e)          (0x11100 + 8 * (e))
-#define GSI_STATUS              0x12000
-#define CH_CMD                  0x12008
-#define EV_CH_CMD               0x12010
-#define CNTXT_TYPE_IRQ          0x12080
-#define CNTXT_TYPE_IRQ_MSK      0x12088
-#define CNTXT_SRC_CH_IRQ        0x12090
-#define CNTXT_SRC_EV_CH_IRQ     0x12094
-#define CNTXT_SRC_CH_IRQ_MSK    0x12098
-#define CNTXT_SRC_EV_CH_IRQ_MSK 0x1209c
-#define CNTXT_SRC_CH_IRQ_CLR    0x120a0
-#define CNTXT_SRC_EV_CH_IRQ_CLR 0x120a4
-#define CNTXT_SRC_IEOB_IRQ      0x120b0
-#define CNTXT_SRC_IEOB_IRQ_MSK  0x120b8
-#define CNTXT_SRC_IEOB_IRQ_CLR  0x120c0
-#define CNTXT_GLOB_IRQ_STTS     0x12100
-#define CNTXT_GLOB_IRQ_EN       0x12108
-#define CNTXT_GLOB_IRQ_CLR      0x12110
-#define CNTXT_GSI_IRQ_STTS      0x12118
-#define CNTXT_GSI_IRQ_EN        0x12120
-#define CNTXT_GSI_IRQ_CLR       0x12128
-#define CNTXT_INTSET            0x12180
-#define ERROR_LOG               0x12200
-#define ERROR_LOG_CLR           0x12210
-#define INTER_EE_SRC_CH_IRQ_MSK 0xc020
-#define INTER_EE_SRC_EV_CH_IRQ_MSK 0xc024
+/* The GSI's registers for our execution environment (EE 0; v4.11 on redwood, v5.0+ on mona per gsi_reg-v5.0.c) */
+#define CH_CNTXT(c, n)          ((ipa_mona ? 0x14000 : 0xf000) + 0x80 * (c) + 4 * (n))
+#define CH_QOS(c)               ((ipa_mona ? 0x14048 : 0xf05c) + 0x80 * (c))
+#define CH_SCRATCH(c, n)        ((ipa_mona ? 0x1404c : 0xf060) + 0x80 * (c) + 4 * (n))
+#define EV_CNTXT(e, n)          ((ipa_mona ? 0x1c000 : 0x10000) + 0x80 * (e) + 4 * (n))
+#define CH_DOORBELL(c)          ((ipa_mona ? 0x24000 : 0x11000) + 8 * (c))
+#define EV_DOORBELL(e)          ((ipa_mona ? 0x24800 : 0x11100) + 8 * (e))
+#define GSI_STATUS              (ipa_mona ? 0x25000 : 0x12000)
+#define CH_CMD                  (ipa_mona ? 0x25008 : 0x12008)
+#define EV_CH_CMD               (ipa_mona ? 0x25010 : 0x12010)
+#define CNTXT_TYPE_IRQ          (ipa_mona ? 0x25080 : 0x12080)
+#define CNTXT_TYPE_IRQ_MSK      (ipa_mona ? 0x25088 : 0x12088)
+#define CNTXT_SRC_CH_IRQ        (ipa_mona ? 0x25090 : 0x12090)
+#define CNTXT_SRC_CH_IRQ_MSK    (ipa_mona ? 0x25094 : 0x12098)
+#define CNTXT_SRC_CH_IRQ_CLR    (ipa_mona ? 0x25098 : 0x120a0)
+#define CNTXT_SRC_EV_CH_IRQ     (ipa_mona ? 0x2509c : 0x12094)
+#define CNTXT_SRC_EV_CH_IRQ_MSK (ipa_mona ? 0x250a0 : 0x1209c)
+#define CNTXT_SRC_EV_CH_IRQ_CLR (ipa_mona ? 0x250a4 : 0x120a4)
+#define CNTXT_SRC_IEOB_IRQ      (ipa_mona ? 0x250a8 : 0x120b0)
+#define CNTXT_SRC_IEOB_IRQ_MSK  (ipa_mona ? 0x250ac : 0x120b8)
+#define CNTXT_SRC_IEOB_IRQ_CLR  (ipa_mona ? 0x250b0 : 0x120c0)
+#define CNTXT_GLOB_IRQ_STTS     (ipa_mona ? 0x25200 : 0x12100)
+#define CNTXT_GLOB_IRQ_EN       (ipa_mona ? 0x25204 : 0x12108)
+#define CNTXT_GLOB_IRQ_CLR      (ipa_mona ? 0x25208 : 0x12110)
+#define CNTXT_GSI_IRQ_STTS      (ipa_mona ? 0x2520c : 0x12118)
+#define CNTXT_GSI_IRQ_EN        (ipa_mona ? 0x25210 : 0x12120)
+#define CNTXT_GSI_IRQ_CLR       (ipa_mona ? 0x25214 : 0x12128)
+#define CNTXT_INTSET            (ipa_mona ? 0x25220 : 0x12180)
+#define ERROR_LOG               (ipa_mona ? 0x25240 : 0x12200)
+#define ERROR_LOG_CLR           (ipa_mona ? 0x25244 : 0x12210)
+#define INTER_EE_SRC_CH_IRQ_MSK (ipa_mona ? 0xc01c : 0xc020)
+#define INTER_EE_SRC_EV_CH_IRQ_MSK (ipa_mona ? 0xc028 : 0xc024)
 
 #define GSI_CH_ALLOCATE         0x0     /* channel commands (CH_CMD bits 31:24; the channel in 7:0) */
 #define GSI_CH_START            0x1
@@ -137,21 +152,23 @@ gsi_wr(uint32_t offset, uint32_t value)
 #define GSI_CHANNEL_TYPE_GPI    2
 #define ELEMENT_SIZE            16
 
-/* The IPA's endpoint registers (0x70 apart) */
-#define ENDP_INIT_CFG(ep)       (0x808 + 0x70 * (ep))
-#define ENDP_INIT_NAT(ep)       (0x80c + 0x70 * (ep))
-#define ENDP_INIT_HDR(ep)       (0x810 + 0x70 * (ep))
-#define ENDP_INIT_HDR_EXT(ep)   (0x814 + 0x70 * (ep))
-#define ENDP_INIT_HDR_METADATA_MASK(ep) (0x818 + 0x70 * (ep))
-#define ENDP_INIT_MODE(ep)      (0x820 + 0x70 * (ep))
-#define ENDP_INIT_AGGR(ep)      (0x824 + 0x70 * (ep))
-#define ENDP_INIT_HOL_BLOCK_EN(ep) (0x82c + 0x70 * (ep))
-#define ENDP_INIT_DEAGGR(ep)    (0x834 + 0x70 * (ep))
-#define ENDP_INIT_RSRC_GRP(ep)  (0x838 + 0x70 * (ep))
-#define ENDP_INIT_SEQ(ep)       (0x83c + 0x70 * (ep))
-#define ENDP_STATUS(ep)         (0x840 + 0x70 * (ep))
-#define IPA_SHARED_MEM_SIZE     0x54            /* bits 31:16: the local memory's offset in 8-byte units */
-#define IPA_FILT_ROUT_HASH_FLUSH 0x14c
+/* The IPA's endpoint registers (0x70 apart from 0x800 on v4.11; 0x80 apart from 0x1000 on v5.0+ per ipa_reg-v5.0.c) */
+#define ENDP_OFF(ep, r)         ((ipa_mona ? 0x1000 : 0x800) + (ipa_mona ? 0x80 : 0x70) * (ep) + (r))
+#define ENDP_INIT_CFG(ep)       ENDP_OFF(ep, 0x08)
+#define ENDP_INIT_NAT(ep)       ENDP_OFF(ep, 0x0c)
+#define ENDP_INIT_HDR(ep)       ENDP_OFF(ep, 0x10)
+#define ENDP_INIT_HDR_EXT(ep)   ENDP_OFF(ep, 0x14)
+#define ENDP_INIT_HDR_METADATA_MASK(ep) ENDP_OFF(ep, 0x18)
+#define ENDP_INIT_MODE(ep)      ENDP_OFF(ep, 0x20)
+#define ENDP_INIT_AGGR(ep)      ENDP_OFF(ep, 0x24)
+#define ENDP_INIT_HOL_BLOCK_EN(ep) ENDP_OFF(ep, 0x2c)
+#define ENDP_INIT_DEAGGR(ep)    ENDP_OFF(ep, 0x34)
+#define ENDP_INIT_RSRC_GRP(ep)  ENDP_OFF(ep, 0x38)
+#define ENDP_INIT_SEQ(ep)       ENDP_OFF(ep, 0x3c)
+#define ENDP_STATUS(ep)         ENDP_OFF(ep, 0x40)
+#define ENDP_FILTER_CACHE_CFG(ep) ENDP_OFF(ep, 0x5c)
+#define IPA_SHARED_MEM_SIZE     (ipa_mona ? 0x40 : 0x54)
+#define IPA_FILT_ROUT_HASH_FLUSH (ipa_mona ? 0x404 : 0x14c) /* FILT_ROUT_CACHE_FLUSH on v5.0+ */
 
 /* ---- memory the hardware reads and writes ------------------------------------------------------ */
 
@@ -359,7 +376,7 @@ channel_setup(struct channel *ch)
 	if (!gsi_command(ch, true, GSI_EVT_ALLOCATE, EV_STATE_ALLOCATED)) {
 		return false;
 	}
-	gsi_wr(EV_CNTXT(e, 0), GSI_CHANNEL_TYPE_GPI | 1u << 16 /* INTYPE: interrupt, not MSI */ | ELEMENT_SIZE << 24);
+	gsi_wr(EV_CNTXT(e, 0), GSI_CHANNEL_TYPE_GPI | (ipa_mona ? 1u << 7 : 1u << 16) /* EV_INTYPE: interrupt */ | ELEMENT_SIZE << 24);
 	gsi_wr(EV_CNTXT(e, 1), ch->slots * ELEMENT_SIZE);
 	gsi_wr(EV_CNTXT(e, 2), (uint32_t)ch->event_ring.phys);
 	gsi_wr(EV_CNTXT(e, 3), (uint32_t)(ch->event_ring.phys >> 32));
@@ -373,8 +390,9 @@ channel_setup(struct channel *ch)
 	if (!gsi_command(ch, false, GSI_CH_ALLOCATE, CH_STATE_ALLOCATED)) {
 		return false;
 	}
-	gsi_wr(CH_CNTXT(c, 0), GSI_CHANNEL_TYPE_GPI | (ch->to_ipa ? 1u << 3 : 0) | e << 14 | ELEMENT_SIZE << 24);
-	gsi_wr(CH_CNTXT(c, 1), ch->slots * ELEMENT_SIZE);
+	gsi_wr(CH_CNTXT(c, 0), GSI_CHANNEL_TYPE_GPI | (ch->to_ipa ? (ipa_mona ? 1u << 7 : 1u << 3) : 0) |
+	    (ipa_mona ? 0 : e << 14) | ELEMENT_SIZE << 24);
+	gsi_wr(CH_CNTXT(c, 1), (ch->slots * ELEMENT_SIZE) | (ipa_mona ? e << 24 : 0)); /* ERINDEX in CNTXT_1[31:24] on v5.0 */
 	gsi_wr(CH_CNTXT(c, 2), (uint32_t)ch->tre_ring.phys);
 	gsi_wr(CH_CNTXT(c, 3), (uint32_t)(ch->tre_ring.phys >> 32));
 	/* QOS: the command channel gets the lowest round-robin weight and no escape buffer; the doorbell counts bytes */
@@ -433,7 +451,8 @@ endpoint_program(const struct channel *ch)
 	} else {
 		ipa_wr(ENDP_INIT_DEAGGR(ep), 0);
 	}
-	ipa_wr(ENDP_INIT_RSRC_GRP(ep), 0);              /* resource group 0: UL/DL (the only one with limits) */
+	/* v5.0 (ipa_data-v5.0.c:146): AP_MODEM_RX uses DST_DL group 1; others use group 0 */
+	ipa_wr(ENDP_INIT_RSRC_GRP(ep), (!ch->to_ipa && ch == &modem_rx && ipa_mona) ? 1 : 0);
 	if (ch->to_ipa) {
 		ipa_wr(ENDP_INIT_SEQ(ep), ch->command ? 0 /* DMA */ : 4 /* 2_PASS_SKIP_LAST_UC */);
 	}
@@ -564,8 +583,9 @@ ipa_command(const char *what, uint8_t opcode, const void *payload, size_t size)
  * headers 0x688, 0x440 bytes in all.
  */
 #define FILTERED_ENDPOINTS      ((1ull << 2) | (1ull << 5) | (1ull << 8))
+#define FILTERED_ENDPOINTS_V5   ((1ull << 2) | (1ull << 12) | (1ull << 15)) /* ipa_data-v5.0.c:120,164,179 */
 #define FILTER_ENTRIES          4               /* the bitmap and one per filtering endpoint */
-#define ROUTE_ENTRIES           15
+#define ROUTE_ENTRIES           (ipa_mona ? 19u : 15u) /* v5.0: 0x98 / 8 = 19 entries */
 
 static bool
 table_init(const char *what, uint8_t opcode, bool filter, uint32_t hashed_offset, uint32_t offset)
@@ -586,31 +606,43 @@ table_init(const char *what, uint8_t opcode, bool filter, uint32_t hashed_offset
 static bool
 tables_setup(void)
 {
+	struct table_layout {
+		uint16_t v4_rt_h, v4_rt, v6_rt_h, v6_rt, v4_flt_h, v4_flt, v6_flt_h, v6_flt, hdr, hdr_sz;
+		uint32_t flush;
+	};
+	static const struct table_layout v4_11 = { 0x488, 0x508, 0x588, 0x608, 0x288, 0x308, 0x388, 0x408, 0x688, 0x440, 0x1111 };
+	static const struct table_layout v5_0 = { 0x1488, 0x1528, 0x15c8, 0x1668, 0x1288, 0x1308, 0x1388, 0x1408, 0x1708, 0x420, 0x11 };
+	const struct table_layout *l = ipa_mona ? &v5_0 : &v4_11;
 	uint64_t *t = (uint64_t *)table.virt;
 	struct {
 		uint64_t hdr_table_addr;
 		uint32_t flags, reserved;
 	} headers;
+	uint32_t rt_entries = ROUTE_ENTRIES;
 
 	t[0] = 0;                                       /* the zero rule */
-	t[1] = FILTERED_ENDPOINTS << 1;                 /* the filter bitmap */
-	for (unsigned n = 0; n < ROUTE_ENTRIES; n++) {
+	/* ipa_table.c:61-66: v5.0+ omits the global-rule bit 0 shift, using direct endpoint bits */
+	t[1] = ipa_mona ? FILTERED_ENDPOINTS_V5 : (FILTERED_ENDPOINTS << 1);
+	for (unsigned n = 0; n < rt_entries; n++) {
 		t[2 + n] = table.phys;
 	}
-	dma_sync(table.virt, (2 + ROUTE_ENTRIES) * 8);
-	if (!table_init("IPv4 route table init", IPA_CMD_IP_V4_ROUTING_INIT, false, 0x488, 0x508) ||
-	    !table_init("IPv6 route table init", IPA_CMD_IP_V6_ROUTING_INIT, false, 0x588, 0x608) ||
-	    !table_init("IPv4 filter table init", IPA_CMD_IP_V4_FILTER_INIT, true, 0x288, 0x308) ||
-	    !table_init("IPv6 filter table init", IPA_CMD_IP_V6_FILTER_INIT, true, 0x388, 0x408)) {
+	dma_sync(table.virt, (2 + rt_entries) * 8);
+	if (!table_init("IPv4 route table init", IPA_CMD_IP_V4_ROUTING_INIT, false, l->v4_rt_h, l->v4_rt) ||
+	    !table_init("IPv6 route table init", IPA_CMD_IP_V6_ROUTING_INIT, false, l->v6_rt_h, l->v6_rt) ||
+	    !table_init("IPv4 filter table init", IPA_CMD_IP_V4_FILTER_INIT, true, l->v4_flt_h, l->v4_flt) ||
+	    !table_init("IPv6 filter table init", IPA_CMD_IP_V6_FILTER_INIT, true, l->v6_flt_h, l->v6_flt)) {
 		return false;
 	}
 	headers.hdr_table_addr = zero.phys;
-	headers.flags = 0x440 | (mem_offset + 0x688) << 12;
+	headers.flags = l->hdr_sz | (mem_offset + l->hdr) << 12;
 	headers.reserved = 0;
 	if (!ipa_command("header table init", IPA_CMD_HDR_INIT_LOCAL, &headers, sizeof(headers))) {
 		return false;
 	}
-	ipa_wr(IPA_FILT_ROUT_HASH_FLUSH, 0x1111);      /* the hashed tables' caches, flushed */
+	if (ipa_mona) {
+		ipa_wr(ENDP_FILTER_CACHE_CFG(modem_tx.endpoint), 0);
+	}
+	ipa_wr(IPA_FILT_ROUT_HASH_FLUSH, l->flush);     /* hashed/cached tables flushed */
 	return true;
 }
 
@@ -788,6 +820,14 @@ hakios_ipa_data_setup(void)
 	if (PAGE_SIZE != RECEIVE_BUFFER) {
 		printf("ipa: pages of %lu bytes, not %u: no data path\n", (unsigned long)PAGE_SIZE, RECEIVE_BUFFER);
 		return false;
+	}
+	ipa_mona = ipa_is_mona();
+	if (ipa_mona) {
+		/* ipa_data-v5.0.c:65-156 (TLV count 25 fits in slots=64: 2*25-1 = 49 <= 64) */
+		command.id = 12; command.endpoint = 14;
+		lan_rx.id = 13; lan_rx.endpoint = 16;
+		modem_tx.id = 11; modem_tx.endpoint = 2; modem_tx.tlv = 25;
+		modem_rx.id = 1; modem_rx.endpoint = 23;
 	}
 	if (ipa_regs == 0) {
 		ipa_regs = ml_io_map(IPA_REGS_PHYS, IPA_REGS_SIZE);
