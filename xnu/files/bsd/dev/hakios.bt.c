@@ -970,15 +970,59 @@ static LCK_GRP_DECLARE(bt_lck_grp, "hakios-bt");
 static LCK_MTX_DECLARE(bt_uart_lock, &bt_lck_grp);     /* the UART: the pump below, and writers from userland */
 static uint32_t to_ios_packets, from_ios_packets;
 
+/*
+ * bt_diag=1 (with hakios.bt_ios.c's): how long each write of iOS's to the chip takes, the chip held off by
+ * its CTS included -- an A2DP packet that waits too long is flushed --, and which stray bytes come, when
+ */
+static uint64_t diag_last_write_ms;
+static uint32_t diag_on, diag_writes, diag_slow5, diag_slow20, diag_slow60, diag_max_us, diag_stray[3], diag_stray_logged;
+extern void hakios_bt_ios_diag_summary(void);
+
+static uint64_t
+now_us(void)
+{
+	uint64_t ns;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / NSEC_PER_USEC;
+}
+
+static void
+diag_stray_byte(uint8_t b)
+{
+	diag_stray[b == 0xfe ? 0 : b == 0xfd ? 1 : 2]++;
+	if (diag_on && diag_stray_logged < 120) {
+		diag_stray_logged++;
+		printf("bt_diag: stray byte %#04x from the chip (%u ms since the last write from iOS ended)\n", b,
+		    (uint32_t)(now_ms() - diag_last_write_ms));
+	}
+}
+
 static bool
 ios_send(const uint8_t *packet, uint32_t length)
 {
 	bool ok;
 
+	uint64_t start = now_us(), took;
+
 	lck_mtx_lock(&bt_uart_lock);
 	ok = uart_write(packet, length);
 	lck_mtx_unlock(&bt_uart_lock);
 	from_ios_packets++;
+	if (diag_on) {
+		took = now_us() - start;
+		diag_writes++;
+		diag_last_write_ms = now_ms();
+		if (took > diag_max_us) {
+			diag_max_us = (uint32_t)took;
+		}
+		diag_slow5 += took > 5000;
+		diag_slow20 += took > 20000;
+		diag_slow60 += took > 60000;
+		if (took > 20000) {
+			printf("bt_diag: a write from iOS (type %#x, %u bytes) took %llu ms\n", packet[0], length, took / 1000);
+		}
+	}
 	return ok;
 }
 
@@ -1044,6 +1088,7 @@ pump_thread(__unused void *arg, __unused wait_result_t wr_)
 				uint8_t b = ring_peek(0);
 
 				ring_tail = (ring_tail + 1) % sizeof(ring);
+				diag_stray_byte(b);
 				if (b == 0xfd) {                /* in-band sleep's "wake", if it is on after all */
 					uint8_t ack = 0xfc;
 
@@ -1061,10 +1106,16 @@ pump_thread(__unused void *arg, __unused wait_result_t wr_)
 			hakios_bt_ios_rx_h4(packet, n);
 			to_ios_packets++;
 		}
-		if (now_ms() - last_note > 60000) {
+		if (now_ms() - last_note > (diag_on ? 10000u : 60000u)) {
 			last_note = now_ms();
 			printf("bt: to iOS %u packets, from iOS %u; junk %u, wakes %u, lost %u, s_irq %#x\n", to_ios_packets,
 			    from_ios_packets, junk_bytes, ibs_wakes, ring_lost, s_irq_seen);
+			if (diag_on) {
+				printf("bt_diag: writes from iOS %u: over 5 ms %u, over 20 ms %u, over 60 ms %u, longest %u us; stray bytes "
+				    "0xfe %u, 0xfd %u, other %u\n", diag_writes, diag_slow5, diag_slow20, diag_slow60, diag_max_us,
+				    diag_stray[0], diag_stray[1], diag_stray[2]);
+				hakios_bt_ios_diag_summary();
+			}
 		}
 		delay_for_interval(500, NSEC_PER_USEC);
 	}
@@ -1145,6 +1196,7 @@ bt_run(void)
 	thread_t thread;
 
 	PE_parse_boot_argn("bt_ios", &give, sizeof(give));
+	PE_parse_boot_argn("bt_diag", &diag_on, sizeof(diag_on));
 	if (!give) {
 		return;
 	}

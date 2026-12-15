@@ -137,6 +137,108 @@ static uint32_t opt_pass_le5;
 static uint32_t opt_loopback;
 static unsigned log_budget;
 
+/*
+ * bt_diag=1: what A2DP's dropouts need, without bt_trace's flood: the events the controller sends iOS
+ * counted by code, every Flush Occurred (0x11) and link-mode change logged, the commands that set a
+ * link's flush timeout, packet types and policy logged with their answers, and the ACL packets from iOS
+ * counted by their packet-boundary flag (0: not automatically flushable, 2: flushable).
+ * hakios_bt_ios_diag_summary() prints the counts (hakios.bt.c, every 10 s).
+ */
+static uint32_t opt_diag;
+/*
+ * bt_flush=N: Write Automatic Flush Timeout (0x0c28) from iOS goes to the controller with N slots of 0.625 ms
+ * (0: never flush) in place of iOS's own. iOS's 60/200 ms suit Apple's Broadcom controllers; this Qualcomm
+ * one then flushes about one A2DP packet in forty (bt_diag), and AirPods sound garbled. Unset: as iOS asks.
+ */
+static uint32_t opt_flush = 0xffffffffu;
+static uint32_t diag_events[256], diag_acl_pb[4], diag_logged;
+#define DIAG_LOG_LIMIT          600u
+
+static bool
+diag_watched(uint16_t opcode)
+{
+	switch (opcode) {
+	case 0x0c27: case 0x0c28:               /* Read/Write Automatic Flush Timeout */
+	case 0x0c08: case 0x0c5f:               /* Flush, Enhanced Flush */
+	case 0x040f:                            /* Change Connection Packet Type */
+	case 0x080d: case 0x080f:               /* Write Link Policy Settings, Write Default Link Policy */
+	case 0x0803: case 0x0804:               /* Sniff Mode, Exit Sniff Mode */
+	case 0x0807:                            /* QoS Setup */
+	case 0x0c35:                            /* Host Number Of Completed Packets */
+	case 0x1005:                            /* Read Buffer Size */
+		return true;
+	}
+	return false;
+}
+
+static void
+diag_tx(const uint8_t *pkt, uint32_t len)
+{
+	if (pkt[0] == 0x02 && len >= 3) {
+		diag_acl_pb[(pkt[2] >> 4) & 3]++;
+	} else if (pkt[0] == 0x01 && len >= 4 && diag_watched((uint16_t)(pkt[1] | pkt[2] << 8)) && diag_logged < DIAG_LOG_LIMIT) {
+		char hex[3 * 12 + 1] = "";
+
+		for (uint32_t i = 4; i < len && i < 4 + 12; i++) {
+			snprintf(hex + 3 * (i - 4), 4, " %02x", pkt[i]);
+		}
+		diag_logged++;
+		printf("bt_diag: iOS sends %#06x:%s\n", (unsigned)(pkt[1] | pkt[2] << 8), hex);
+	}
+}
+
+static void
+diag_rx(const uint8_t *pkt, uint32_t len)
+{
+	if (pkt[0] != 0x04 || len < 3) {
+		return;
+	}
+	diag_events[pkt[1]]++;
+	if (diag_logged >= DIAG_LOG_LIMIT) {
+		return;
+	}
+	if (pkt[1] == 0x11 && len >= 5) {               /* Flush Occurred */
+		diag_logged++;
+		printf("bt_diag: FLUSH OCCURRED on handle %#x (controller)\n", (pkt[3] | pkt[4] << 8) & 0x0fff);
+	} else if (pkt[1] == 0x39 && len >= 5) {        /* Enhanced Flush Complete */
+		diag_logged++;
+		printf("bt_diag: enhanced flush complete, handle %#x\n", (pkt[3] | pkt[4] << 8) & 0x0fff);
+	} else if ((pkt[1] == 0x14 || pkt[1] == 0x1b || pkt[1] == 0x1d) && len >= 3) {
+		char hex[3 * 8 + 1] = "";
+
+		for (uint32_t i = 3; i < len && i < 3 + 8; i++) {
+			snprintf(hex + 3 * (i - 3), 4, " %02x", pkt[i]);
+		}
+		diag_logged++;
+		printf("bt_diag: event %#x (%s):%s\n", pkt[1], pkt[1] == 0x14 ? "mode change" : pkt[1] == 0x1b ? "max slots" :
+		    "packet type changed", hex);
+	} else if (pkt[1] == 0x0e && len >= 7 && diag_watched((uint16_t)(pkt[4] | pkt[5] << 8))) {
+		char hex[3 * 8 + 1] = "";
+
+		for (uint32_t i = 7; i < len && i < 7 + 8; i++) {
+			snprintf(hex + 3 * (i - 7), 4, " %02x", pkt[i]);
+		}
+		diag_logged++;
+		printf("bt_diag: controller answers %#06x: status %#x%s\n", (unsigned)(pkt[4] | pkt[5] << 8), pkt[6], hex);
+	} else if (pkt[1] == 0x0f && len >= 7 && diag_watched((uint16_t)(pkt[5] | pkt[6] << 8))) {
+		diag_logged++;
+		printf("bt_diag: controller status for %#06x: %#x\n", (unsigned)(pkt[5] | pkt[6] << 8), pkt[3]);
+	}
+}
+
+void hakios_bt_ios_diag_summary(void);
+void
+hakios_bt_ios_diag_summary(void)
+{
+	if (!opt_diag) {
+		return;
+	}
+	printf("bt_diag: events to iOS: NOCP(0x13) %u, flush occurred(0x11) %u, mode change(0x14) %u, vendor(0xff) %u, "
+	    "cmd complete %u, cmd status %u; ACL from iOS by PB flag: 0 %u, 1 %u, 2 %u, 3 %u\n", diag_events[0x13],
+	    diag_events[0x11], diag_events[0x14], diag_events[0xff], diag_events[0x0e], diag_events[0x0f], diag_acl_pb[0],
+	    diag_acl_pb[1], diag_acl_pb[2], diag_acl_pb[3]);
+}
+
 static inline uint32_t
 rx_used_locked(void)
 {
@@ -453,7 +555,27 @@ dispatch_tx_packet(const uint8_t *pkt, uint32_t len)
 		}
 	}
 
+	if (opt_diag) {
+		diag_tx(pkt, len);
+	}
 	if (handle_local_cmd(pkt, len, ops)) {
+		return;
+	}
+
+	if (opt_flush != 0xffffffffu && pkt[0] == 0x01 && len >= 8 && pkt[1] == 0x28 && pkt[2] == 0x0c && pkt[3] == 4) {
+		uint8_t rewritten[8];
+		uint32_t slots = opt_flush > 0x07ff ? 0x07ff : opt_flush;
+
+		memcpy(rewritten, pkt, 8);
+		rewritten[6] = (uint8_t)slots;
+		rewritten[7] = (uint8_t)(slots >> 8);
+		if (opt_diag && diag_logged < DIAG_LOG_LIMIT) {
+			diag_logged++;
+			printf("bt_diag: flush timeout %u slots from iOS sent as %u (bt_flush)\n", (unsigned)(pkt[6] | pkt[7] << 8), slots);
+		}
+		if (ops != NULL && ops->send_h4 != NULL) {
+			(void)ops->send_h4(rewritten, 8);
+		}
 		return;
 	}
 
@@ -532,6 +654,9 @@ hakios_bt_ios_rx_h4(const uint8_t *pkt, uint32_t len)
 		}
 	}
 
+	if (opt_diag) {
+		diag_rx(local, len);
+	}
 	lck_mtx_lock(&bt_ios_lock);
 	rx_push_locked(local, len);
 	lck_mtx_unlock(&bt_ios_lock);
@@ -996,6 +1121,8 @@ hakios_bt_ios_init(void)
 	int major;
 
 	PE_parse_boot_argn("bt_trace", &opt_trace, sizeof(opt_trace));
+	PE_parse_boot_argn("bt_diag", &opt_diag, sizeof(opt_diag));
+	PE_parse_boot_argn("bt_flush", &opt_flush, sizeof(opt_flush));
 	PE_parse_boot_argn("bt_pass_vs", &opt_pass_vs, sizeof(opt_pass_vs));
 	PE_parse_boot_argn("bt_soft_reset", &opt_soft_reset, sizeof(opt_soft_reset));
 	PE_parse_boot_argn("bt_spoof_vid", &opt_spoof_vid, sizeof(opt_spoof_vid));
