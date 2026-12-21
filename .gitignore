@@ -4,6 +4,8 @@
 /*
 !/.gitignore
 !/README.md
+!/README.original.md
+!/CHANGELOG.md
 !/CONTRIBUTING.md
 !/ci/
 !/README.uk.md
