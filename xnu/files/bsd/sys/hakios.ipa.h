@@ -28,6 +28,7 @@
  */
 bool hakios_ipa_data_setup(void);
 bool hakios_ipa_data_ready(void);
+void hakios_ipa_modem_endpoints(uint32_t *to_modem, uint32_t *from_modem);
 /* One IP packet to the modem on QMAP mux `mux`. Copied. False if dropped (no room, too long). */
 bool hakios_ipa_transmit(uint8_t mux, const void *packet, size_t length);
 /*

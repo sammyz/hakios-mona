@@ -284,6 +284,17 @@ struct block_layout {
 };
 #define BLOCK_CALL(block, type, ...) ((type)((struct block_layout *)(block))->invoke)((block), __VA_ARGS__)
 
+/* As the aggregator's own updaters end (_updateServiceItem:... at 0x1c5044250): the item's data has changed, post it. */
+static void
+item_changed(id self, long item)
+{
+	SEL notify = sel_registerName("_notifyItemChanged:");
+
+	if (class_getInstanceMethod(object_getClass(self), notify)) {
+		((void (*)(id, SEL, int))objc_msgSend)(self, notify, (int)item);
+	}
+}
+
 static void
 update_signal_item(id self, SEL sel, long item, void *data, id sim, void *getter, void *setter)
 {
@@ -317,8 +328,9 @@ update_signal_item(id self, SEL sel, long item, void *data, id sim, void *getter
 	if (shown > 5) {
 		shown = 5;
 	}
-	if ((up > 0 || registered > 0) && shown > 0 && setter != NULL && data != NULL) {
-		BLOCK_CALL(setter, void (*)(void *, void *, int), data, shown);
+	if (sim != nil && (up > 0 || registered > 0) && shown > 0 && setter != NULL && data != NULL) {
+		BLOCK_CALL(setter, void (*)(void *, int), shown);        /* (the setter holds the data itself: one argument) */
+		item_changed(self, item);
 		((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
 		if (shown != cellular_last_bars) {
 			say("hakios: cellular: %d bars shown (item %ld; kernel bars %d, %d dBm, registered %d)\n", shown, item, bars, dbm, registered);
@@ -353,11 +365,15 @@ update_service_item(id self, SEL sel, long item, void *data, id sim, id other, v
 		say("hakios: cellular: service item %ld: data %p, SIM info %p, other %p; string getter %p setter %p, content type getter %p "
 		    "setter %p; the kernel's network \"%s\"\n", item, data, (void *)sim, (void *)other, g1, s1, g3, s3, name);
 	}
-	if (registered > 0 && name[0] != 0 && s1 != NULL && data != NULL) {
+	if (sim != nil && registered > 0 && name[0] != 0 && s1 != NULL && data != NULL) {
 		CFStringRef string = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8);
 
 		if (string != NULL) {
-			BLOCK_CALL(s1, void (*)(void *, void *, CFStringRef), data, string);
+			BLOCK_CALL(s1, void (*)(void *, CFStringRef), string);   /* (one argument, as above) */
+			if (s3 != NULL) {
+				BLOCK_CALL(s3, void (*)(void *, unsigned long), 0);     /* a network's name (2: "No SIM" and the like) */
+			}
+			item_changed(self, item);
 			((void (*)(id, SEL, long, BOOL))objc_msgSend)(self, sel_registerName("_setItem:enabled:"), item, YES);
 			if (strcmp(shown, name) != 0) {
 				snprintf(shown, sizeof(shown), "%s", name);
@@ -430,8 +446,21 @@ cellular_hook(void)
 	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), 3 * NSEC_PER_SEC, NSEC_PER_SEC / 2);
 	dispatch_source_set_event_handler(timer, ^{
 		static int last_registered = -2, last_bars = -2;
+		static char last_name[64];
 		int registered = sysctl_int("kern.hakios.cellular_registered"), bars = sysctl_int("kern.hakios.cellular_bars");
+		char name[64] = "";
+		size_t size = sizeof(name) - 1;
 
+		sysctlbyname("kern.hakios.cellular_operator", name, &size, NULL, 0);
+		if ((registered != last_registered || strcmp(name, last_name) != 0) && cellular_aggregator != nil) {
+			/* the network's name comes after the registration: the "No SIM" item is asked too */
+			SEL service = sel_registerName("_updateServiceItem");
+
+			snprintf(last_name, sizeof(last_name), "%s", name);
+			if (class_getInstanceMethod(object_getClass(cellular_aggregator), service)) {
+				((void (*)(id, SEL))objc_msgSend)(cellular_aggregator, service);
+			}
+		}
 		if ((registered != last_registered || bars != last_bars) && cellular_aggregator != nil) {
 			SEL update = sel_registerName("_updateSignalStrengthItem");
 

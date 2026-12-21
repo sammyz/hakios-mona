@@ -39,6 +39,8 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 
+static size_t do_put(int fd, const char *path, const char *size_text, const char *pending, size_t pending_size);
+
 extern char **environ;
 extern int proc_kmsgbuf(void *buffer, uint32_t buffersize);  /* libproc (libSystem); the iOS SDK has no libproc.h */
 extern int reboot(int howto);                                   /* sys/reboot.h; RB_AUTOBOOT = 0 */
@@ -359,7 +361,7 @@ serve(int fd)
 	char line[LINE_MAX_], *word[WORDS_MAX];
 	size_t have = 0;
 
-	says(fd, "rshell on HakiOS: ls DIR, cat FILE, dmesg, sysctl NAME..., mem, dt, reboot, exit, or a program (full path)\n"
+	says(fd, "rshell on HakiOS: ls DIR, cat FILE, put PATH SIZE, dmesg, sysctl NAME..., mem, dt, reboot, exit, or a program (full path)\n"
 	    "rshell$ ");
 	for (;;) {
 		ssize_t n = read(fd, line + have, sizeof(line) - 1 - have);
@@ -394,6 +396,10 @@ serve(int fd)
 					do_mem(fd);
 				} else if (strcmp(word[0], "dt") == 0) {
 					do_dt(fd);
+				} else if (strcmp(word[0], "put") == 0 && count > 2) {
+					size_t taken = do_put(fd, word[1], word[2], line + used, have - used);
+
+					used += taken;
 				} else if (strcmp(word[0], "reboot") == 0) {
 					/* the phone restarts; a fastboot boot is not kept, so it comes up in its own system */
 					says(fd, "rebooting\n");
@@ -412,6 +418,66 @@ serve(int fd)
 			have = 0;               /* (a line too long: dropped) */
 		}
 	}
+}
+
+/*
+ * "put PATH SIZE": the next SIZE bytes on the connection are the file PATH (made, with the directories
+ * above it; replaced if it was there). `pending' holds what was read past the command line already;
+ * the number of its bytes the file took is returned. For firmware too large for the boot image, put into
+ * the memory filesystem (/private/var) for a test (scratch/rsh-put.py on the computer).
+ */
+static size_t
+do_put(int fd, const char *path, const char *size_text, const char *pending, size_t pending_size)
+{
+	char dir[1024], buffer[65536];
+	long long size = atoll(size_text), left;
+	size_t used = 0;
+	int out;
+
+	if (size < 0 || strlen(path) >= sizeof(dir)) {
+		says(fd, "put: bad arguments\n");
+		return 0;
+	}
+	strlcpy(dir, path, sizeof(dir));
+	for (char *slash = strchr(dir + 1, '/'); slash != NULL; slash = strchr(slash + 1, '/')) {
+		*slash = 0;
+		(void)mkdir(dir, 0755);
+		*slash = '/';
+	}
+	out = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	left = size;
+	if (pending_size > 0 && left > 0) {
+		used = pending_size < (size_t)left ? pending_size : (size_t)left;
+		if (out >= 0 && write(out, pending, used) != (ssize_t)used) {
+			close(out);
+			out = -1;
+		}
+		left -= (long long)used;
+	}
+	while (left > 0) {
+		ssize_t n = read(fd, buffer, left < (long long)sizeof(buffer) ? (size_t)left : sizeof(buffer));
+
+		if (n <= 0) {
+			break;
+		}
+		if (out >= 0 && write(out, buffer, (size_t)n) != n) {
+			close(out);
+			out = -1;
+		}
+		left -= n;
+	}
+	if (out >= 0) {
+		close(out);
+	}
+	if (out < 0 || left != 0) {
+		says(fd, "put: FAILED\n");
+	} else {
+		char done[64];
+
+		snprintf(done, sizeof(done), "put: %lld bytes\n", size);
+		says(fd, done);
+	}
+	return used;
 }
 
 /* the kernel's user space watchdog (boot-arg uwdt=SECONDS): "still here", every 10 s */

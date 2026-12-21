@@ -66,19 +66,23 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 				    value[4] ? ", the first " : "", value[4] ? value[5] : 0);
 			}
 			next.registered = value[0] == 1;
-			if (!next.registered) {
-				next.has_signal = false;
-				next.bars = 0;
-			}
+			/*
+			 * (upstream) The serving system and the signal strength come in separate messages and alternate: the
+			 * last reading is kept, and bars are shown only while registered.
+			 */
+			next.bars = next.registered && next.has_signal ? bars_for(next.dbm) : 0;
 			serving = true;
-		} else if (message == 0x24 && type == 0x10 && size >= 5 && size >= (size_t)5 + value[4]) {
-			/* the current PLMN: MCC, MNC (16 bits each), the description's length and bytes */
-			unsigned n = value[4] < sizeof(next.operator_name) - 1 ? value[4] : sizeof(next.operator_name) - 1;
+		} else if (message == 0x24 && type == 0x12 && size >= 5 && size >= (size_t)5 + value[4]) {
+			/* the current PLMN (libqmi: TLV 0x12; 0x10 is the roaming indicator): MCC, MNC (16 bits each), the description's length and bytes */
+			unsigned n = value[4] < sizeof(next.operator_name) - 1 ? value[4] : sizeof(next.operator_name) - 1, i;
 
 			next.mcc = le16(value);
 			next.mnc = le16(value + 2);
-			memcpy(next.operator_name, value + 5, n);
-			next.operator_name[n] = 0;
+			/* (the network's bytes, shown on a console: a '?' for what is not printable ASCII) */
+			for (i = 0; i < n && value[5 + i] != 0; i++) {
+				next.operator_name[i] = value[5 + i] >= 0x20 && value[5 + i] <= 0x7e ? (char)value[5 + i] : '?';
+			}
+			next.operator_name[i] = 0;
 		} else if ((message == 0x4f || message == 0x51) && type == 0x17 && size >= 4) {
 			level = (int16_t)le16(value); radio = 12; signal = true;
 		} else if ((message == 0x4f || message == 0x51) && type == 0x14 && size >= 6 && radio != 12) {

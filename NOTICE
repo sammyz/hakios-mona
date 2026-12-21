@@ -30,3 +30,5 @@ Fetched at build time, never committed:
   user's own phone (devices/poco-x5-pro/pull-firmware.sh).
 - lzfse (Apple, BSD-3-Clause), built by xnuloader/mkidentity.sh when no LZFSE decoder is installed.
 - Mesa (for GL=1 images), Procursus and Sileo packages (tools/mk-jb.sh): their own licenses.
+- hk_telephony (HakiOS for the Redmi K40, xiongnemo/hakios-alioth), userland/src/hk_telephony.m and
+  userland/com.hakios.telephony.plist, changed for mona: MIT, Copyright (c) 2025-2026 the HakiOS authors.

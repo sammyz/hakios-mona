@@ -87,6 +87,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
 extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
 extern uint64_t kvtophys(vm_offset_t va);
+extern bool hakios_rpmh_regulator_on(const char *name, uint32_t mv);    /* (hakios.goodix.c) */
 extern void loader_return(void);
 extern kern_return_t thread_terminate(thread_t thread);
 extern vm_offset_t pe_arm_get_soc_base_phys(void);
@@ -229,6 +230,19 @@ option(const char *name)
 
 	return PE_parse_boot_argn(name, &value, sizeof(value)) && value != 0;
 }
+
+/*
+ * No data session: asked for (modem_data_off=1), and always on mona unless modem_data_on=1. There the IPA does not take
+ * this processor's commands yet, and a session with nobody at its other end makes the modem give up 13 s after it
+ * registers (ds_rmnet_meta_sm.c:5650).
+ */
+static bool
+data_off(void)
+{
+	return option("modem_data_off") || (mpss_mona && !option("modem_data_on"));
+}
+
+static void cellular_gone(void);
 
 /* ---- register access (as in hakios.wifi.c) ------------------------------------------------------- */
 
@@ -875,10 +889,29 @@ rail_position(const char *name, uint32_t level, uint32_t *address)
 				at += snprintf(levels + at, sizeof(levels) - (size_t)at, " %u", value);
 			}
 			printf("mpss: %u: RPMh has %s\n", step, levels);
-			for (unsigned l = 0; l < entry[i].length / 2u && l < 16; l++) {
-				if ((uint32_t)(data[2 * l] | data[2 * l + 1] << 8) >= level) {
+			{
+				int highest = -1;
+
+				for (unsigned l = 0; l < entry[i].length / 2u && l < 16; l++) {
+					uint32_t value = (uint32_t)(data[2 * l] | data[2 * l + 1] << 8);
+
+					if (l > 0 && value == 0) {
+						break;
+					}
+					if (value >= level) {
+						*address = entry[i].address;
+						return (int)l;
+					}
+					highest = (int)l;
+				}
+				/*
+				 * mona: mss.lvl stops at 320 and the device tree asks 384 (mx-uV-uA of remoteproc-mss): its
+				 * highest, as Linux's rpmh-regulator gives a request above the table the top corner.
+				 */
+				if (highest > 0) {
+					printf("mpss: %u: %s has no level %u: its highest (position %d)\n", step, name, level, highest);
 					*address = entry[i].address;
-					return (int)l;
+					return highest;
 				}
 			}
 			return -1;
@@ -1074,6 +1107,8 @@ static uint32_t mpss_memory = 0x8b800000u, mpss_memory_size = 0x0f600000u;
  * system undoes and the reading of the small image's memory below does not; and it is there only
  * once the root is mounted, so only modem=1, which waits for that on its own thread, finds it so.
  */
+extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+
 static const uint8_t *
 root_file(const char *name, uint64_t *size)
 {
@@ -1084,12 +1119,32 @@ root_file(const char *name, uint64_t *size)
 	uint8_t *data;
 	int left = 0, error;
 
+	/*
+	 * mona: the root is the iOS system image on the SD card, which has no /fw; the firmware travels in the
+	 * boot image's small disk (fw/, as the GPU's and the audio DSP's do). A copy of ours, as below, so that
+	 * the callers free it the same way.
+	 */
+	{
+		uint64_t image_size = 0;
+		const uint8_t *image = hakios_image_file("fw", name, &image_size, NULL);
+
+		if (image != NULL && image_size != 0 && image_size <= MPSS_MEMORY_SIZE &&
+		    (data = kalloc_data(image_size, Z_WAITOK)) != NULL) {
+			memcpy(data, image, image_size);
+			*size = image_size;
+			return data;
+		}
+	}
 	if (rootvnode == NULLVP) {
 		return NULL;
 	}
 	snprintf(path, sizeof(path), "/fw/%s", name);
 	if (vnode_lookup(path, 0, &vnode, context) != 0) {
-		return NULL;
+		/* ... or put into the memory filesystem after boot, for a test (modem_fw_wait, rshell's put) */
+		snprintf(path, sizeof(path), "/private/var/fw/%s", name);
+		if (vnode_lookup(path, 0, &vnode, context) != 0) {
+			return NULL;
+		}
 	}
 	VATTR_INIT(&attributes);
 	VATTR_WANTED(&attributes, va_data_size);
@@ -1321,7 +1376,11 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
 	printf("mpss: %u: about to ask TrustZone %s: smc %#llx, arguments %#llx, %#llx, %#llx\n", step, what, function, first,
 	    second, third);
 	snprintf(last_write, sizeof(last_write), "step %u asked TrustZone %#llx(%#llx, %#llx)", step, function, first, second);
-	for (int i = 0; i < 100; i++) {
+	/*
+	 * A long call (the modem's authentication hashes 118 MB) is preempted by every interrupt and resumed
+	 * (Linux's __scm_smc_do_quirk: for as long as it says so); 100 resumes were 100 ms. Up to a million.
+	 */
+	for (int i = 0; i < 1000000; i++) {
 		register uint64_t x0 __asm__("x0") = i == 0 ? function : SCM_INTERRUPTED;
 		register uint64_t x1 __asm__("x1") = arguments;
 		register uint64_t x2 __asm__("x2") = first;
@@ -1335,7 +1394,7 @@ scm(const char *what, uint64_t function, uint64_t arguments, uint64_t first, uin
 		    "+r" (x7) : : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
 		session = x6;
 		if (x0 != SCM_INTERRUPTED) {
-			printf("mpss: %u: TrustZone returns %d, answer %#llx\n", step, (int32_t)x0, x1);
+			printf("mpss: %u: TrustZone returns %d, answer %#llx (resumed %d times)\n", step, (int32_t)x0, x1, i);
 			*answer = x1;
 			return (int32_t)x0;
 		}
@@ -1506,6 +1565,45 @@ step_header(void)
 	}
 
 	announce("hand the image's header to TrustZone to check its signature (image 4), in a page of ours");
+	/*
+	 * mona: what Android's driver does first (dt: remoteproc-mss interconnects rproc_ddr and crypto_ddr):
+	 * a vote for the buses from the crypto engine, which TrustZone checks the header's hashes with, to
+	 * memory -- parrot's qxm_crypto: CE0, the aggre2 NoC SN3/SN0, SH0, MC0, ACV (modem_ce_off=1: none).
+	 * The votes stay: the modem is checked again on every start.
+	 */
+	if (mpss_mona && !option("modem_ce_off")) {
+		static const char *const crypto_buses[] = { "CE0", "SN3", "SN0", "SH0", "MC0", "ACV" };
+
+		for (unsigned b = 0; b < sizeof(crypto_buses) / sizeof(crypto_buses[0]); b++) {
+			bool voted = rpmh_command(crypto_buses[b], BCM_VOTE(true, 0x3fffu));
+
+			printf("mpss: %u: the bus %s for the crypto engine: %s\n", step, crypto_buses[b], voted ? "voted for" : "NOT VOTED");
+		}
+		settle();
+	}
+	/*
+	 * mona: the header below 4 GB (dt: the modem's second memory-region is Linux's CMA pool, alloc-ranges
+	 * up to 4 GB: Android hands TrustZone the header there); ours is far above. The last page of the compute
+	 * DSP's reserved memory (cdsp_region 0x89400000, 10 MB, no-map, unused here; the modem's file buffer is
+	 * its first 2.5 MB), uncached. modem_hdr_pa=ADDRESS: another page; modem_hdr_pa=0: a page of ours.
+	 */
+	{
+		uint64_t header_pa = mpss_mona ? 0x89400000ull + 0xa00000ull - 0x4000ull : 0;
+		volatile uint8_t *window;
+
+		PE_parse_boot_argn("modem_hdr_pa", &header_pa, sizeof(header_pa));
+		if (header_pa != 0 && image.header_size <= 0x4000 &&
+		    (window = (volatile uint8_t *)ml_io_map_unmappable((vm_offset_t)header_pa, 0x4000, VM_WIMG_IO)) != NULL) {
+			for (uint32_t i = 0; i < 0x4000; i++) {
+				window[i] = i < image.header_size ? ((const uint8_t *)image.header)[i] : 0;
+			}
+			__asm__ volatile ("dsb sy" ::: "memory");
+			settle();
+			printf("mpss: %u: the header (%u bytes) at %#llx, below 4 GB\n", step, (unsigned)image.header_size, header_pa);
+			result = scm("to take the modem's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, PAS_MPSS, header_pa, 0, 0, &answer);
+			goto asked;
+		}
+	}
 	if (kmem_alloc(kernel_map, &page, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		printf("mpss: %u: no memory\n", step);
 		return false;
@@ -1516,6 +1614,7 @@ step_header(void)
 	}
 	settle();
 	result = scm("to take the modem's header", SCM_PAS_INIT_IMAGE, SCM_VALUE_AND_BUFFER, PAS_MPSS, kvtophys(page), 0, 0, &answer);
+asked:
 	if (result != 0 || answer != 0) {
 		printf("mpss: %u: TRUSTZONE DOES NOT TAKE THE HEADER: the call returns %d, its answer is %#llx\n", step, result, answer);
 		return false;
@@ -3560,6 +3659,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 				gave_up = true;
 				printf("mpss: link: THE MODEM SAYS IT HAS GIVEN UP (\"slave-kernel\" = %#x)\n", dsp_state(&words));
 				show_crash_reason();
+				cellular_gone();
 			}
 		}
 		for (;;) {
@@ -3695,6 +3795,30 @@ rmtfs_load(void)
 		uint64_t size = 0;
 		int error = hakios_ufs_read_partition(rmtfs_files[f].partition, 0, NULL, 0, &size);
 
+		if (error == ENXIO) {
+			/*
+			 * No storage (mona: a fastboot boot leaves UEFI's UFS driver unstarted, so the loader has no
+			 * ufs=2): a copy of the partition, dumped once from Android, put into /private/var/fw/efs/ with
+			 * the firmware (scratch/rsh-put.py). The modem's writes go to that copy in memory only.
+			 */
+			char name[64];
+			uint64_t copy_size = 0;
+			const uint8_t *copy;
+
+			snprintf(name, sizeof(name), "efs/%s", rmtfs_files[f].partition);
+			copy = root_file(name, &copy_size);
+			if (copy != NULL && copy_size != 0 && copy_size <= (64u << 20)) {
+				if (rmtfs_files[f].data != NULL) {
+					kfree_data(rmtfs_files[f].data, rmtfs_files[f].size);
+				}
+				rmtfs_files[f].data = __DECONST(uint8_t *, copy);
+				rmtfs_files[f].size = copy_size;
+				printf("mpss: %u: the partition %s (%s): %llu bytes from the copy /private/var/fw/%s\n", step,
+				    rmtfs_files[f].partition, rmtfs_files[f].path, copy_size, name);
+				loaded++;
+				continue;
+			}
+		}
 		if (error != 0 || size == 0 || size > (64u << 20)) {
 			printf("mpss: %u: the partition %s: %s (%d)\n", step, rmtfs_files[f].partition, error == ENXIO ?
 			    "no storage to read it from (the loader was not asked for ufs=2)" : "not read", error);
@@ -3731,7 +3855,13 @@ rmtfs_load(void)
  * window, as the modem reads it.
  */
 /* redwood: cdsp@9c700000; mona DT: /reserved-memory/cdsp_region@89400000 (10 MB no-map, CDSP unused) */
-#define RMTFS_BUFFER_PA         (mpss_mona ? 0x89400000ull : 0x9c700000ull)
+/*
+ * mona: TrustZone does not share the CDSP's no-map region with the modem (-2: not the main OS's to give,
+ * as Android's buffer is: dynamic, from its CMA pool below 4 GB). This kernel has no memory of its own below
+ * 4 GB; the display's splash_region (0xb8000000, 44 MB, the main OS's, not no-map) has 8.6 MB unused after
+ * the window server's two frames (to 0xba22a000): the buffer is 0xba800000..0xbaa80000.
+ */
+#define RMTFS_BUFFER_PA         (mpss_mona ? 0xba800000ull : 0x9c700000ull)
 
 static bool
 rmtfs_buffer_make(void)
@@ -3751,7 +3881,7 @@ rmtfs_buffer_make(void)
 		*(volatile uint64_t *)(rmtfs_window + i) = 0;
 	}
 	settle();
-	printf("mpss: %u: the modem's buffer: %u bytes at %#llx (the compute DSP's memory, unused here)\n", step, RMTFS_BUFFER_SIZE,
+	printf("mpss: %u: the modem's buffer: %u bytes at %#llx (see RMTFS_BUFFER_PA)\n", step, RMTFS_BUFFER_SIZE,
 	    rmtfs_buffer_pa);
 	return true;
 }
@@ -3810,12 +3940,30 @@ rmtfs_share(bool in)
 		destinations = 1;
 	}
 	pa = kvtophys(memory);
+	/*
+	 * mona: TrustZone takes these lists only below 4 GB (as the modem's header, step 4: -2 for ours far above):
+	 * a page of the main OS's memory below 4 GB, after the buffer (modem_assign_pa=0: ours).
+	 */
+	uint64_t low_pa = mpss_mona ? 0xbaaf8000ull : 0;      /* (the splash region's last pages: see RMTFS_BUFFER_PA) */
+	volatile uint8_t *low = NULL;
+
+	PE_parse_boot_argn("modem_assign_pa", &low_pa, sizeof(low_pa));
+	if (low_pa != 0 && (low = (volatile uint8_t *)ml_io_map_unmappable((vm_offset_t)low_pa, PAGE_SIZE, VM_WIMG_IO)) != NULL) {
+		pa = low_pa;
+	}
 	page->more[0] = sources * 4;                                    /* argument 3: the size of the sources */
 	page->more[1] = pa + 128;                                       /* 4: the destinations */
 	page->more[2] = destinations * sizeof(page->destinations[0]);   /* 5: their size */
 	page->more[3] = 0;                                              /* 6: spare */
 	for (vm_offset_t line = memory; line < memory + PAGE_SIZE; line += 64) {
 		__asm__ volatile ("dc civac, %0" : : "r" (line));
+	}
+	if (low != NULL) {
+		for (uint32_t i = 0; i < 512; i++) {
+			low[i] = ((const uint8_t *)memory)[i];
+		}
+		__asm__ volatile ("dsb sy" ::: "memory");
+		printf("mpss: %u: the lists for TrustZone at %#llx, below 4 GB\n", step, pa);
 	}
 	settle();
 	announce(in ? "ask TrustZone to let the modem into our buffer for its files (the memory assigned to HLOS and MSS, both "
@@ -4383,6 +4531,28 @@ tftp_file_of(const char *path)
 	return NULL;
 }
 
+/*
+ * The modem's own directories, as Android's tftp_server maps them (/vendor/rfs/msm/mpss): /readwrite is
+ * persist's rfs/msm/mpss (calibration, slot data), /readonly/vendor/fsg the vendor's modem settings. Copies
+ * dumped from Android, put with the firmware into fw/rfs/; what the modem writes is kept in memory only.
+ */
+static bool
+tftp_copy_of(const char *path, char *name, size_t size)
+{
+	static const struct {
+		const char *prefix, *directory;
+	} copies[] = { { "/readwrite/", "rfs/readwrite/" }, { "/readonly/vendor/fsg/", "rfs/fsg/" } };
+
+	for (unsigned i = 0; i < sizeof(copies) / sizeof(copies[0]); i++) {
+		size_t n = strlen(copies[i].prefix);
+
+		if (strncmp(path, copies[i].prefix, n) == 0 && strnstr(path + n, "..", strlen(path + n)) == NULL) {
+			return snprintf(name, size, "%s%s", copies[i].directory, path + n) < (int)size;
+		}
+	}
+	return false;
+}
+
 /* A request to our TFTP port: a read starts a transfer on a port of its own; anything else is refused. From the link's thread. */
 static void
 tftp_receive(__unused void *context, uint32_t node, uint32_t port, const void *data, size_t length)
@@ -4517,15 +4687,17 @@ tftp_receive(__unused void *context, uint32_t node, uint32_t port, const void *d
 			t->borrowed = true;
 		}
 	}
-	if (file == NULL && tftp_file_of(name) == NULL) {
+	if (file == NULL && tftp_file_of(name) == NULL && !tftp_copy_of(name, fwname, sizeof(fwname))) {
 		printf("mpss: tftp: the modem reads \"%s\": NOT A PATH SERVED HERE\n", name);
 		tftp_error(tftp_port, node, port, TFTP_ENOENT, "file not found");
 		tftp_refused++;
 		return;
 	}
 	if (file == NULL) {
-		snprintf(fwname, sizeof(fwname), "image/%s", tftp_file_of(name));
-		file = root_file(fwname, &size);
+		if (tftp_file_of(name) != NULL) {
+			snprintf(fwname, sizeof(fwname), "image/%s", tftp_file_of(name));
+		}
+		file = root_file(fwname, &size);        /* (or tftp_copy_of()'s name, from above) */
 	} else {
 		strlcpy(fwname, "(written by the modem)", sizeof(fwname));
 	}
@@ -5262,9 +5434,19 @@ static volatile uint32_t dms_answers;
 static volatile uint32_t dms_result, dms_error;
 static uint16_t dms_transaction;
 static int cellular_up, cellular_registered, cellular_bars, cellular_dbm, cellular_radio;
+static int cellular_sim;                        /* the SIM: 0 none, 1 there and not ready, 2 ready */
 static char cellular_operator[40];               /* "MCC MNC name" of the serving network; "" when none */
 static char cellular_ip[20], cellular_gateway[20], cellular_dns[44];  /* the data session's addresses; "" until it is up */
 static int cellular_data, cellular_mtu;         /* 1 once the data session is up */
+
+/* The modem has given up or is stopped: no service, no SIM -- not the last it said (the status bar kept its bars). */
+static void
+cellular_gone(void)
+{
+	cellular_up = cellular_registered = cellular_bars = cellular_dbm = cellular_radio = 0;
+	cellular_sim = cellular_data = 0;
+	cellular_operator[0] = 0;
+}
 static uint32_t nas_polls, nas_changes;
 
 SYSCTL_DECL(_kern_hakios);
@@ -5272,6 +5454,7 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_up, CTLFLAG_RD | CTLFLAG_LOCKED, &ce
     "the modem runs and its network access service answers");
 SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_registered, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_registered, 0,
     "registered with a network");
+SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_sim, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_sim, 0, "the SIM: 0 none, 1 not ready, 2 ready");
 SYSCTL_INT(_kern_hakios, OID_AUTO, cellular_bars, CTLFLAG_RD | CTLFLAG_LOCKED, &cellular_bars, 0, "signal, 0 to 4 bars");
 SYSCTL_STRING(_kern_hakios, OID_AUTO, cellular_operator, CTLFLAG_RD | CTLFLAG_LOCKED, cellular_operator, 0,
     "the serving network: its name as the modem gives it; empty when none");
@@ -5300,6 +5483,7 @@ nas_changed(__unused void *context, const struct hakios_nas_state *state)
 {
 	nas_changes++;
 	cellular_registered = state->registered;
+	cellular_up = 1;
 	snprintf(cellular_operator, sizeof(cellular_operator), "%s", state->registered ? state->operator_name : "");
 	cellular_bars = state->bars;
 	cellular_dbm = state->has_signal ? state->dbm : 0;
@@ -5460,26 +5644,65 @@ static bool keep;                       /* (defined below: the DSP and the link 
 #define WDS_START_NETWORK_INTERFACE 0x0020
 #define WDS_GET_CURRENT_SETTINGS 0x002d
 #define WDS_BIND_MUX_DATA_PORT  0x00a2
+#define WDS_SET_IP_FAMILY       0x004d
 #define QMI_WDA                 0x1a
 #define WDA_SET_DATA_FORMAT     0x0020
+#define QMI_DPM                 0x2f            /* Data Port Mapper */
+#define DPM_OPEN_PORT           0x0020
 #define DATA_ENDPOINT_EMBEDDED  4               /* the IPA, "interface" 1: where the packets of this session go (as ModemManager binds it) */
 #define DATA_ENDPOINT_INTERFACE 1
 #define DATA_MUX                1               /* the QMAP mux id (hakios.cell.c carries mux 1) */
-static struct hakios_qrtr_port *wds_port, *wda_port;
-static uint32_t wds_node, wds_port_number, wda_node, wda_port_number;
+static struct hakios_qrtr_port *wds_port, *wda_port, *dpm_port;
+static uint32_t wds_node, wds_port_number, wda_node, wda_port_number, dpm_node, dpm_port_number;
 static volatile bool wds_started, wds_up, wds_bound, wda_set;
+static volatile bool dpm_done, dpm_open, wda_sent, wda_done;  /* the port mapped, the data format asked and answered */
+static uint64_t data_setup_began;       /* when WDS was first seen: the mapping and the format get 20 s before the bind goes ahead */
 static volatile bool wds_bind_sent, wds_start_pending;
 static uint64_t wds_last_try;           /* when the bind or the session was last sent, for the retry */
 static uint32_t wds_handle;
 static void wds_send_start(void);
 
 /*
- * Before the session: the modem is told how the packets of the embedded port (the IPA) are
- * framed -- raw IP in QMAP, without checksum offload, aggregated up to 16 packets or 14 KB
- * downlink -- (WDA Set Data Format 0x20, as ModemManager does for the IPA), and our WDS client is
- * bound to QMAP mux 1 of that port (WDS Bind Mux Data Port 0xa2), so that this session's packets
- * are the ones with mux 1 that hakios.ipa.c sends and receives.
+ * Before the session, the modem is told where its data goes and how it is framed, in the order
+ * ModemManager follows for a modem behind the IPA (its port for the "ipa" network driver):
+ *
+ *   1. DPM Open Port (Data Port Mapper, service 0x2f, 0x20): the hardware data port -- the embedded
+ *      endpoint, interface 1, and the IPA endpoints it runs on. The modem's receiving end is our
+ *      transmit endpoint (2) and its transmitting end our receive endpoint (16; mona: 23), which is how Linux
+ *      exports them (ipa_sysfs.c: modem/tx_endpoint_id, rx_endpoint_id) and MM hands them over.
+ *      Without this the modem knows no embedded port: WDA answers InvalidOperation, the mux bind
+ *      Internal, the session InvalidOperation -- what cycles 38 to 41 got.
+ *   2. WDA Set Data Format (0x1a, 0x20) on that port: raw IP in QMAP (v1: no checksum headers, as
+ *      hakios.ipa.c programs the endpoints), at most 16 packets or 14 KB per downlink aggregate.
+ *   3. WDS Bind Mux Data Port, Set IP Family, Start Network Interface: wds_advance() below.
+ *
+ * Each step goes on when the one before has been answered, or after 20 s without an answer.
+ * modem_dpm_off=1 / modem_wda_off=1: those steps left out.
  */
+static void
+wda_send_format(void)
+{
+	/* raw IP, QMAP both ways, downlink at most 16 packets or 14 KB per aggregate, on the embedded port */
+	uint8_t request[7 + 7 + 7 + 7 + 7 + 7 + 11] = { 0, 0x43, 0, WDA_SET_DATA_FORMAT & 0xff, WDA_SET_DATA_FORMAT >> 8, 0, 0,
+		0x11, 4, 0, 2, 0, 0, 0,
+		0x12, 4, 0, 5, 0, 0, 0,
+		0x13, 4, 0, 5, 0, 0, 0,
+		0x15, 4, 0, 16, 0, 0, 0,
+		0x16, 4, 0, 0x00, 0x38, 0, 0,
+		0x17, 8, 0, DATA_ENDPOINT_EMBEDDED, 0, 0, 0, DATA_ENDPOINT_INTERFACE, 0, 0, 0 };
+
+	if (wda_sent || wda_port == NULL || wda_port_number == 0) {
+		return;
+	}
+	/* (the link's thread and the steps' both come here: whichever takes the flag first sends, the other does not) */
+	if (__atomic_exchange_n(&wda_sent, true, __ATOMIC_SEQ_CST)) {
+		return;
+	}
+	request[5] = sizeof(request) - 7;
+	tell("mpss: wda: about to set the data format of the embedded port: raw IP in QMAP, no checksum offload\n");
+	qrtr_send(wda_port, wda_node, wda_port_number, request, sizeof(request));
+}
+
 static void
 wda_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
 {
@@ -5500,8 +5723,10 @@ wda_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
 	if ((v = qmi_tlv(m, length, 0x12, &size)) != NULL && size >= 4) { ul = (uint32_t)(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24); }
 	if ((v = qmi_tlv(m, length, 0x13, &size)) != NULL && size >= 4) { dl = (uint32_t)(v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24); }
 	wda_set = result == 0;
-	tell("mpss: wda: the data format %s: result %u error %u; link layer %u (2: raw IP), aggregation up %u down %u (5: QMAP)\n",
-	    result == 0 ? "is set" : "IS REFUSED", result, error, link, ul, dl);
+	wda_done = true;
+	tell("mpss: wda: THE DATA FORMAT %s: result %u error %u; link layer %u (2: raw IP), aggregation up %u down %u (5: QMAP)\n",
+	    result == 0 ? "IS SET" : "IS REFUSED", result, error, link, ul, dl);
+	wds_advance();
 }
 
 static void
@@ -5512,22 +5737,66 @@ wda_server(__unused void *context, bool arrived, uint32_t service, __unused uint
 		return;
 	}
 	if (arrived) {
-		/* raw IP, QMAP both ways, downlink at most 16 packets or 14 KB per aggregate, on the embedded port */
-		uint8_t request[7 + 7 + 7 + 7 + 7 + 7 + 11] = { 0, 0x43, 0, WDA_SET_DATA_FORMAT & 0xff, WDA_SET_DATA_FORMAT >> 8, 0, 0,
-			0x11, 4, 0, 2, 0, 0, 0,
-			0x12, 4, 0, 5, 0, 0, 0,
-			0x13, 4, 0, 5, 0, 0, 0,
-			0x15, 4, 0, 16, 0, 0, 0,
-			0x16, 4, 0, 0x00, 0x38, 0, 0,
-			0x17, 8, 0, DATA_ENDPOINT_EMBEDDED, 0, 0, 0, DATA_ENDPOINT_INTERFACE, 0, 0, 0 };
-
 		wda_node = node;
 		wda_port_number = port;
-		request[5] = sizeof(request) - 7;
-		tell("mpss: wda: about to set the data format of the embedded port: raw IP in QMAP, no checksum offload\n");
-		qrtr_send(wda_port, node, port, request, sizeof(request));
+		if (dpm_done || option("modem_dpm_off")) {
+			wda_send_format();
+		}
 	} else if (node == wda_node && port == wda_port_number) {
 		wda_node = wda_port_number = 0;
+	}
+}
+
+static void
+dpm_receive(__unused void *context, __unused uint32_t node, __unused uint32_t port, const void *data, size_t length)
+{
+	const uint8_t *m = data;
+	uint16_t size = 0;
+	const uint8_t *v;
+	uint32_t result = ~0u, error = ~0u;
+
+	if (length < 7 || m[0] != 2 || (uint16_t)(m[3] | m[4] << 8) != DPM_OPEN_PORT) {
+		return;
+	}
+	probe_dump("dpm", m, length);
+	if ((v = qmi_tlv(m, length, 2, &size)) != NULL && size >= 4) {
+		result = (uint32_t)(v[0] | v[1] << 8);
+		error = (uint32_t)(v[2] | v[3] << 8);
+	}
+	dpm_open = result == 0;
+	dpm_done = true;
+	tell("mpss: dpm: THE EMBEDDED DATA PORT %s: result %u error %u\n", dpm_open ? "IS OPEN" : "IS NOT OPENED", result, error);
+	wda_send_format();
+}
+
+static void
+dpm_server(__unused void *context, bool arrived, uint32_t service, __unused uint32_t version, __unused uint32_t instance, uint32_t node,
+    uint32_t port)
+{
+	if (service != QMI_DPM) {
+		return;
+	}
+	if (arrived) {
+		uint32_t to_modem = 2, from_modem = 16;
+		/* TLV 0x11, the hardware data ports: a one-byte count, then per port the endpoint type, the interface
+		 * number, the modem's receiving endpoint (ours that sends) and its transmitting one (ours that receives) */
+		uint8_t request[7 + 3 + 1 + 16] = { 0, 0x45, 0, DPM_OPEN_PORT & 0xff, DPM_OPEN_PORT >> 8, 20, 0, 0x11, 17, 0, 1 };
+		unsigned at = 11;
+
+		hakios_ipa_modem_endpoints(&to_modem, &from_modem);
+		dpm_node = node;
+		dpm_port_number = port;
+#define PUT32(x) do { request[at++] = (uint8_t)(x); request[at++] = (uint8_t)((x) >> 8); request[at++] = (uint8_t)((x) >> 16); request[at++] = (uint8_t)((x) >> 24); } while (0)
+		PUT32(DATA_ENDPOINT_EMBEDDED);
+		PUT32(DATA_ENDPOINT_INTERFACE);
+		PUT32(to_modem);
+		PUT32(from_modem);
+#undef PUT32
+		tell("mpss: dpm: about to open the embedded data port (interface %u, the modem receives on IPA endpoint %u and sends on %u)\n",
+		    DATA_ENDPOINT_INTERFACE, to_modem, from_modem);
+		qrtr_send(dpm_port, node, port, request, sizeof(request));
+	} else if (node == dpm_node && port == dpm_port_number) {
+		dpm_node = dpm_port_number = 0;
 	}
 }
 
@@ -5582,8 +5851,22 @@ wds_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
 		wds_bound = result == 0;
 		tell("mpss: wds: the client %s to mux %u of the embedded port (result %u, error %u); the session waits for registration%s\n",
 		    wds_bound ? "is bound" : "IS NOT BOUND", DATA_MUX, result, error, wds_bound ? "" : " (started all the same)");
+		{
+			/* the client's IP family: IPv4 (WDS Set IP Family 0x4d), as MM does before starting */
+			uint8_t family[11] = { 0, 0x46, 0, WDS_SET_IP_FAMILY & 0xff, WDS_SET_IP_FAMILY >> 8, 4, 0, 0x01, 1, 0, 4 };
+
+			qrtr_send(wds_port, wds_node, wds_port_number, family, sizeof(family));
+		}
 		wds_last_try = now_us();        /* give the session a moment after the bind */
 		wds_advance();
+	} else if (m[0] == 2 && message == WDS_SET_IP_FAMILY) {
+		uint32_t result = ~0u, error = ~0u;
+
+		if ((v = qmi_tlv(m, length, 2, &size)) != NULL && size >= 4) {
+			result = (uint32_t)(v[0] | v[1] << 8);
+			error = (uint32_t)(v[2] | v[3] << 8);
+		}
+		tell("mpss: wds: the IP family (IPv4) %s (result %u, error %u)\n", result == 0 ? "is set" : "is not set", result, error);
 	} else if (m[0] == 2 && message == WDS_GET_CURRENT_SETTINGS) {
 		uint32_t ip = 0, gw = 0, mask = 0, dns1 = 0, dns2 = 0, mtu = 0;
 		char a[20], g[20], d1[20], d2[20], mk[20];
@@ -5632,15 +5915,19 @@ wds_server(__unused void *context, bool arrived, uint32_t service, __unused uint
 static void
 wds_open(void)
 {
-	if (wds_port == NULL && !option("modem_data_off")) {
+	if (wds_port == NULL && !data_off()) {
 		wds_port = qrtr_open(wds_receive, wds_server, NULL);
 		if (wds_port != NULL) {
 			qrtr_lookup(wds_port, QMI_WDS, 0, 0);
 		}
 	}
-	/* WDA Set Data Format is for USB/PCIe rmnet; the embedded IPA's format is set by the IPA
-	 * driver (INIT_DRIVER), so WDA returns InvalidOperation here. Opt in with modem_wda=1. */
-	if (wda_port == NULL && option("modem_wda") && !option("modem_data_off")) {
+	if (dpm_port == NULL && !option("modem_dpm_off") && !data_off()) {
+		dpm_port = qrtr_open(dpm_receive, dpm_server, NULL);
+		if (dpm_port != NULL) {
+			qrtr_lookup(dpm_port, QMI_DPM, 0, 0);
+		}
+	}
+	if (wda_port == NULL && !option("modem_wda_off") && !data_off()) {
 		wda_port = qrtr_open(wda_receive, wda_server, NULL);
 		if (wda_port != NULL) {
 			qrtr_lookup(wda_port, QMI_WDA, 0, 0);
@@ -5666,9 +5953,25 @@ wds_advance(void)
 	if (wds_port == NULL || wds_port_number == 0 || wds_up) {
 		return;
 	}
+	if (data_setup_began == 0) {
+		data_setup_began = now_us();
+	}
+	/* the port mapping and the data format first (or 20 s for them); a WDA that never came is not waited for */
+	if (!wds_bind_sent && now_us() - data_setup_began < 20000000ull) {
+		if (!option("modem_dpm_off") && !dpm_done) {
+			return;
+		}
+		if (!option("modem_wda_off") && wda_port_number != 0 && !wda_done) {
+			wda_send_format();      /* (if DPM answered before WDA was there) */
+			return;
+		}
+	}
 	/* bind once (unless modem_data_nobind), before or after registration */
 	if (!wds_bind_sent && !option("modem_data_nobind")) {
-		wds_bind_sent = true;
+		/* (the link's thread and the steps' both come here: one bind, sent by whichever takes the flag first) */
+		if (__atomic_exchange_n(&wds_bind_sent, true, __ATOMIC_SEQ_CST)) {
+			return;
+		}
 		wds_last_try = now_us();
 		tell("mpss: wds: about to bind the client to mux %u of the embedded port (the IPA)\n", DATA_MUX);
 		qrtr_send(wds_port, wds_node, wds_port_number, bind, sizeof(bind));
@@ -5676,7 +5979,9 @@ wds_advance(void)
 	}
 	/* start the session only once registered, and retry while it is refused */
 	if (wds_registered && !wds_start_pending && now_us() - wds_last_try >= WDS_RETRY_US) {
-		wds_start_pending = true;
+		if (__atomic_exchange_n(&wds_start_pending, true, __ATOMIC_SEQ_CST)) {
+			return;                 /* (the other thread is starting it) */
+		}
 		wds_last_try = now_us();
 		wds_send_start();
 	}
@@ -5718,7 +6023,13 @@ wds_close(void)
 		qrtr_close(wda_port);
 		wda_port = NULL;
 	}
-	wds_node = wds_port_number = wda_node = wda_port_number = 0;
+	if (dpm_port != NULL) {
+		qrtr_close(dpm_port);
+		dpm_port = NULL;
+	}
+	wds_node = wds_port_number = wda_node = wda_port_number = dpm_node = dpm_port_number = 0;
+	dpm_done = dpm_open = wda_sent = wda_done = false;
+	data_setup_began = 0;
 	wds_started = wds_up = wds_bound = wda_set = false;
 	wds_bind_sent = wds_start_pending = wds_registered = false;
 	wds_last_try = 0;
@@ -5805,6 +6116,7 @@ uim_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
 		static const char *const app_states[] = { "unknown", "detected", "PIN1 WANTED", "PUK1 wanted", "personalization", "PIN1 blocked",
 			"illegal", "READY" };
 		unsigned at = 8, slots = v[8], first_card = ~0u, primary_gw = (unsigned)(v[0] | v[1] << 8);
+		int sim_now = 0;
 		uint8_t ready_aid[1 + 32] = { 0 };     /* the AID (a length, then the bytes) of a READY USIM in logical slot 1 */
 
 		tell("mpss: uim: the primary GW application is slot %u application %u (0xff: none)\n", v[1], v[0]);
@@ -5816,6 +6128,7 @@ uim_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
 			    card < 3 ? card_states[card] : "?", card, v[at + 1], v[at + 4], apps);
 			if (slot == 0) {
 				first_card = card;
+				sim_now = card == 1;
 			}
 			at += 6;
 			for (unsigned a = 0; a < apps && at + 7 <= size; a++) {
@@ -5826,6 +6139,13 @@ uim_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
 				tell("mpss: uim:   application %u: type %u, state %u (%s), PIN1 state %u (0 unknown, 1 enabled not verified, 2 enabled verified, "
 				    "3 disabled, 4 blocked, 5 permanently blocked), retries %u\n", a, type, state, state < 8 ? app_states[state] : "?",
 				    pin + 1 < size ? v[pin + 1] : 0, pin + 2 < size ? v[pin + 2] : 0);
+				/* (libqmi's QmiUimCardApplicationPersonalizationState and ...Feature) */
+				tell("mpss: uim:   application %u: personalization state %u (0 unknown, 1 in progress, 2 ready, 3 code required, 4 PUK "
+				    "required, 5 blocked), feature %u (0 network, 1 network subset, 2 provider, 3 corporate, 4 SIM, 11 unknown), "
+				    "retries %u, unblock retries %u\n", a, v[at + 2], v[at + 3], v[at + 4], v[at + 5]);
+				if (slot == 0 && card == 1 && state == 7) {
+					sim_now = 2;
+				}
 				if (card == 1 && state == 7 && sim_slot_ready == 0) {
 					sim_slot_ready = slot + 1;
 				}
@@ -5838,6 +6158,7 @@ uim_receive(__unused void *context, __unused uint32_t node, __unused uint32_t po
 				at += 7 + aid + 7;
 			}
 		}
+		cellular_sim = sim_now;
 		/*
 		 * The first (logical) slot is the primary subscription's, the one NAS registers with. On this phone
 		 * (cycle 30) the card there is "ERROR" while the SIM sits READY in slot 2: logical slot 1 is pointed at
@@ -5983,6 +6304,8 @@ sim_probe_open(void)
 	}
 }
 
+static bool sim_pins(const char *when);
+
 /* The three questions, sent; the answers come to uim_receive() and nas2_receive(). */
 static void
 sim_probe(void)
@@ -5992,6 +6315,10 @@ sim_probe(void)
 	uint8_t reg[11] = { 0, 0x33, 0, NAS_INITIATE_NETWORK_REGISTER & 0xff, NAS_INITIATE_NETWORK_REGISTER >> 8, 4, 0, 1, 1, 0, 1 };
 
 	if (uim_port != NULL && uim_port_number != 0) {
+		uint8_t slots[7] = { 0, 0x39, 0, 0x47, 0, 0, 0 };      /* Get Slot Status: which card is where, and whether it is an eUICC */
+
+		sim_pins("with the modem online");
+		qrtr_send(uim_port, uim_node, uim_port_number, slots, sizeof(slots));
 		printf("mpss: uim: about to ask for the card's status (node %u port %u)\n", uim_node, uim_port_number);
 		qrtr_send(uim_port, uim_node, uim_port_number, card, sizeof(card));
 	} else {
@@ -6078,8 +6405,8 @@ step_nas(void)
 			qrtr_send(nas2_port, nas2_node, nas2_port_number, reg, sizeof(reg));
 			printf("mpss: nas: automatic registration asked for again after the provisioning\n");
 		}
-		if (probed && now_us() - watched_at > 10000000ull && uim_port_number != 0 && nas2_port_number != 0) {
-			/* every ten seconds: the card's state as it initializes, and the system's service status */
+		if (probed && now_us() - watched_at > (cellular_sim == 2 ? 10000000ull : 3000000ull) && uim_port_number != 0 && nas2_port_number != 0) {
+			/* every ten seconds (three until the card is ready): the card's state as it initializes, and the system's service status */
 			uint8_t card[7] = { 0, 0x35, 0, UIM_GET_CARD_STATUS & 0xff, UIM_GET_CARD_STATUS >> 8, 0, 0 };
 			uint8_t info[7] = { 0, 0x36, 0, NAS_GET_SYSTEM_INFO & 0xff, NAS_GET_SYSTEM_INFO >> 8, 0, 0 };
 
@@ -6098,8 +6425,12 @@ step_nas(void)
 				data_deadline = now_us() + (uint64_t)data_wait * 1000000ull;
 				tell("mpss: nas: registered; the data session is given up to %u s to come up\n", data_wait);
 			}
-			/* stay in the loop until the data session is up or the data deadline passes */
-			if (wds_up || option("modem_data_off") || now_us() > data_deadline) {
+			/*
+			 * Stay in the loop until the data session is up or the data deadline passes. Without a data session:
+			 * until the card's application is READY, as its state was read before the card had started, and the
+			 * registration asked for after the provisioning has gone out (both are done above, in this loop).
+			 */
+			if (wds_up || now_us() > data_deadline || (data_off() && cellular_sim == 2 && !sim_register_again)) {
 				break;
 			}
 		}
@@ -6179,7 +6510,7 @@ nas_stop(void)
 		dms_port = NULL;
 	}
 	rmtfs_stop();
-	cellular_up = cellular_registered = cellular_bars = cellular_dbm = cellular_radio = 0;
+	cellular_gone();
 }
 
 /* ---- the steps, and their end ----------------------------------------------------------------------- */
@@ -6277,6 +6608,147 @@ steps_thread(__unused void *parameter, __unused wait_result_t result)
 	thread_terminate(current_thread());
 }
 
+/*
+ * mona: the SIM tray's pins (pinctrl-parrot.c: 68 data, 69 clock, 70 reset, 71 card detect of slot 1; 72..75 slot 2),
+ * which the modem drives itself. Android with a card in reads pin 71 high with no pull of the chip's own, so a
+ * supply on the board pulls it up; a low one there is "card absent" to the modem.
+ */
+#define SIM_TLMM_PHYS           0x0f100000ull
+#define SIM_DETECT_PIN          71
+
+static volatile uint8_t *sim_tlmm;
+static bool sim_pull_up;                /* no supply raised the pin: the chip's own pull-up holds it, and is put back after the modem's setting */
+
+static bool
+sim_pins(const char *when)
+{
+	char line[200];
+	int at = 0;
+
+	if (!mpss_mona) {
+		return true;
+	}
+	if (sim_tlmm == NULL && (sim_tlmm = (volatile uint8_t *)ml_io_map(SIM_TLMM_PHYS + 68 * 0x1000, 8 * 0x1000)) == NULL) {
+		return true;
+	}
+	if (sim_pull_up) {
+		volatile uint32_t *r = (volatile uint32_t *)(sim_tlmm + (SIM_DETECT_PIN - 68) * 0x1000);
+
+		if ((r[0] & 3) != 3) {
+			r[0] |= 3;
+			__asm__ volatile ("dsb sy" ::: "memory");
+			sleep_ms(5);
+		}
+	}
+	line[0] = 0;
+	for (unsigned pin = 68; pin < 76; pin++) {
+		volatile uint32_t *r = (volatile uint32_t *)(sim_tlmm + (pin - 68) * 0x1000);
+
+		at += snprintf(line + at, sizeof(line) - (size_t)at, " %u:%#x/%u", pin, r[0], r[1] & 1);
+	}
+	printf("mpss: uim: pins %s (pin:control/level):%s\n", when, line);
+	return (*(volatile uint32_t *)(sim_tlmm + (SIM_DETECT_PIN - 68) * 0x1000 + 4) & 1) != 0;
+}
+
+/* The supplies Android has on and this kernel does not, at Android's voltages, until the card detect pin is high. */
+static void
+sim_supply(void)
+{
+	static const struct {
+		const char *name;
+		uint32_t mv;
+	} supplies[] = { { "ldob18", 1776 }, { "ldob26", 1800 }, { "ldob27", 1800 } };
+	/*
+	 * (the PM6450's own registers under Android: these three are on, though Linux has asked for none of them. Tried
+	 * before without effect on the pin: ldob19, ldob21, ldob23 and ldoe8.)
+	 */
+
+	if (!mpss_mona || option("modem_sim_supply_off")) {
+		return;
+	}
+	if (sim_pins("before the modem's start")) {
+		tell("mpss: uim: the card detect pin is high already\n");
+		return;
+	}
+	for (unsigned s = 0; s < sizeof(supplies) / sizeof(supplies[0]); s++) {
+		bool on = hakios_rpmh_regulator_on(supplies[s].name, supplies[s].mv);
+
+		sleep_ms(30);
+		if (sim_pins(supplies[s].name)) {
+			tell("mpss: uim: THE CARD DETECT PIN IS HIGH WITH %s (%u mV)\n", supplies[s].name, supplies[s].mv);
+			return;
+		}
+		printf("mpss: uim: %s %s: the card detect pin is still low\n", supplies[s].name, on ? "on" : "NOT GIVEN");
+	}
+	{
+		/* the chip's own weak pull-up for a moment, then the pin as it was: high tells of a pin nobody drives */
+		volatile uint32_t *r = (volatile uint32_t *)(sim_tlmm + (SIM_DETECT_PIN - 68) * 0x1000);
+		uint32_t control = r[0];
+
+		r[0] = control | 3;
+		__asm__ volatile ("dsb sy" ::: "memory");
+		sleep_ms(5);
+		printf("mpss: uim: with a pull-up of the chip's own the card detect pin is %s\n", (r[1] & 1) ? "HIGH: nobody drives it, "
+		    "its supply is missing" : "LOW: something holds it down");
+		sim_pull_up = (r[1] & 1) != 0 && !option("modem_sim_pull_off");
+		if (!sim_pull_up) {
+			r[0] = control;
+		}
+		__asm__ volatile ("dsb sy" ::: "memory");
+	}
+	tell("mpss: uim: THE CARD DETECT PIN STAYS LOW with every supply Android has on: no card, or another cause\n");
+}
+
+/*
+ * mona: what the unit is, told to the modem as Motorola's kernel tells it (motorola-kernel-modules, drivers/mmi_info/
+ * mmi_unit_info.c: mmi_unit_smem_setup()): 1024 bytes in item 134 of the shared memory's global partition, a struct
+ * mmi_unit_info of version 3 with the revision, the serial numbers, the carrier the phone was made for and the device's name.
+ * They are this phone's own, as its Android has them, and so not in the source: fw/unit-info.bin (scratch/unit-info.py).
+ */
+#define ITEM_UNIT_INFO          134
+#define UNIT_INFO_SIZE          1024
+
+static void
+unit_info(void)
+{
+	uint32_t cacheline = 0, partition_size = 0, size = 0, at, partition;
+	uint64_t bytes = 0;
+	const uint8_t *record;
+
+	if (!mpss_mona || option("modem_unit_info_off")) {
+		return;
+	}
+	if ((record = root_file("unit-info.bin", &bytes)) == NULL || bytes != UNIT_INFO_SIZE) {
+		tell("mpss: unit info: no fw/unit-info.bin of %u bytes: the modem is not told what the unit is\n", UNIT_INFO_SIZE);
+		return;
+	}
+	at = smem_item(ITEM_UNIT_INFO, &size);
+	if (at != 0) {
+		printf("mpss: unit info: item %u is there already (%u bytes)\n", ITEM_UNIT_INFO, size);
+	} else {
+		partition = smem_partition(SMEM_GLOBAL, SMEM_GLOBAL, &cacheline, &partition_size);
+		if (partition == 0) {
+			tell("mpss: unit info: THE SHARED MEMORY HAS NO GLOBAL PARTITION: nothing is written\n");
+		} else if (our_item_make(partition, ITEM_UNIT_INFO, UNIT_INFO_SIZE)) {
+			at = smem_item(ITEM_UNIT_INFO, &size);
+		}
+	}
+	if (at != 0 && size >= UNIT_INFO_SIZE && (at & 3) == 0) {
+		for (uint32_t i = 0; i < UNIT_INFO_SIZE; i += 4) {
+			smem_poke(at + i, le32(record + i));
+		}
+		settle();
+		tell("mpss: unit info: THE MODEM IS TOLD WHAT THE UNIT IS (item %u at +%#x, version %u)\n", ITEM_UNIT_INFO, at, smem_word(at));
+	} else {
+		tell("mpss: unit info: NOT WRITTEN (item at %#x, %u bytes)\n", at, size);
+	}
+	{
+		uint8_t *gone = __DECONST(uint8_t *, record);
+
+		kfree_data(gone, bytes);
+	}
+}
+
 static void
 whole_thread(__unused void *parameter, __unused wait_result_t result)
 {
@@ -6287,6 +6759,34 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 	for (unsigned waited = 0; waited < 300 && rootvnode == NULLVP; waited++) {
 		sleep_ms(200);
 	}
+	/*
+	 * modem_fw_wait=S: the firmware is too large for the boot image (its loader takes 64 MB) and is not on the
+	 * system image: it is put into /private/var/fw after boot (rshell's put, scratch/rsh-put.py), the file
+	 * /private/var/fw/ready last. Up to S seconds for that.
+	 */
+	{
+		uint32_t wait_s = 0;
+
+		if (PE_parse_boot_argn("modem_fw_wait", &wait_s, sizeof(wait_s)) && wait_s != 0) {
+			vfs_context_t context = vfs_context_kernel();
+			vnode_t ready = NULLVP;
+			uint32_t waited_s = 0;
+
+			tell("mpss: waiting up to %u s for the firmware in /private/var/fw (modem_fw_wait)\n", wait_s);
+			while (waited_s < wait_s && vnode_lookup("/private/var/fw/ready", 0, &ready, context) != 0) {
+				sleep_ms(1000);
+				waited_s++;
+			}
+			if (ready != NULLVP) {
+				vnode_put(ready);
+				tell("mpss: the firmware is there after %u s\n", waited_s);
+			} else {
+				tell("mpss: no /private/var/fw/ready within %u s: going on all the same\n", wait_s);
+			}
+		}
+	}
+	unit_info();
+	sim_supply();
 	run_steps();
 	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
 		services += qrtr_servers[i].there;

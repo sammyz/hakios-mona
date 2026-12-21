@@ -781,6 +781,14 @@ hakios_ipa_poll(void (*receive)(uint8_t mux, const uint8_t *packet, size_t lengt
 	return rc.packets;
 }
 
+/* For the modem's Data Port Mapper (hakios.mpss.c: DPM Open Port). The numbers are set for the phone when the data path starts. */
+void
+hakios_ipa_modem_endpoints(uint32_t *to_modem, uint32_t *from_modem)
+{
+	*to_modem = modem_tx.endpoint;
+	*from_modem = ipa_is_mona() ? 23 : modem_rx.endpoint;      /* (the data path may be off: modem_ipa_data_off) */
+}
+
 bool
 hakios_ipa_data_ready(void)
 {
@@ -814,6 +822,12 @@ hakios_ipa_data_setup(void)
 			printf("ipa: no data path (modem_ipa_data_off)\n");
 			return false;
 		}
+		off = 0;
+		if (ipa_is_mona() && (!PE_parse_boot_argn("modem_data_on", &off, sizeof(off)) || off == 0)) {
+			printf("ipa: no data path on mona without modem_data_on=1 (the IPA does not take our commands yet)\n");
+			return false;
+		}
+		off = 0;
 		PE_parse_boot_argn("modem_ipa_data_trace", &off, sizeof(off));
 		trace = off != 0;
 	}
