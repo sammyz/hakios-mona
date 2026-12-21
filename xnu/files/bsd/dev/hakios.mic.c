@@ -77,6 +77,10 @@ extern void loader_log_putc(char c);
 extern bool hakios_adsp_is_mona(void);
 extern bool hakios_adsp_gpr(uint32_t src_port, uint32_t dest_port, uint32_t token, uint32_t opcode, const void *payload,
     uint32_t length, uint32_t ms, struct hakios_apr_answer *answer);
+typedef bool (*hakios_gpr_events_t)(uint32_t src_port, uint32_t dest_port, uint32_t opcode, uint32_t token,
+    const uint32_t *words, uint32_t bytes);
+extern void hakios_adsp_gpr_events_second(hakios_gpr_events_t handler);
+#include "hakios.mic_replay.h"
 
 struct mic_hw {
 	const char *name;
@@ -182,6 +186,15 @@ static void
 sleep_ms(uint32_t ms)
 {
 	delay_for_interval(ms, NSEC_PER_MSEC);
+}
+
+static uint64_t
+now_us(void)
+{
+	uint64_t nanoseconds;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &nanoseconds);
+	return nanoseconds / 1000;
 }
 
 static uint32_t __attribute__((noinline))
@@ -414,9 +427,8 @@ devote(uint32_t block)
 #define PARAM_ID_RSC_AUDIO_HW_CLK               0x0800102cu
 #define Q6PRM_HW_CORE_ID_LPASS                  1u
 #define Q6PRM_HW_CORE_ID_DCODEC                 2u
-#define LPASS_CLK_ID_VA_CORE_MCLK               56u
-#define LPASS_CLK_ID_TX_CORE_MCLK               57u
-#define LPASS_CLK_ID_TX_CORE_NPL_MCLK           58u
+#define LPASS_CLK_ID_VA_CORE_MCLK               0x307u
+#define LPASS_CLK_ID_TX_CORE_MCLK               0x30cu
 
 static bool va_clock;
 
@@ -429,11 +441,12 @@ prm_cmd(const char *what, uint32_t opcode, const void *payload, uint32_t length,
 		say("mic: %s (GPR opcode %#x): NO ANSWER\n", what, opcode);
 		return false;
 	}
-	if (answer.opcode != wanted || answer.words[0] != 0) {
-		say("mic: %s: refused (opcode %#x, status %#x)\n", what, answer.opcode, answer.words[0]);
+	/* (the parameter's id is echoed first, then comes the status: q6prm.c prm_callback()) */
+	if (answer.opcode != wanted || answer.words[1] != 0) {
+		say("mic: %s: refused (opcode %#x, for %#x, status %#x)\n", what, answer.opcode, answer.words[0], answer.words[1]);
 		return false;
 	}
-	say("mic: %s: done\n", what);
+	note("mic: %s: done\n", what);
 	return true;
 }
 
@@ -476,7 +489,7 @@ static bool
 clocks_on(void)
 {
 	if (mic_mona) {
-		if (!prm_core("Q6PRM LPASS HW macro vote", Q6PRM_HW_CORE_ID_LPASS, true)) {
+		if (!prm_core("Q6PRM LPASS HW core vote", Q6PRM_HW_CORE_ID_LPASS, true)) {
 			return false;
 		}
 		voted[LPASS_HW_MACRO_BLOCK] = true;
@@ -486,8 +499,8 @@ clocks_on(void)
 		voted[LPASS_HW_DCODEC_BLOCK] = true;
 		va_clock = prm_clk("Q6PRM VA core MCLK (19.2 MHz)", LPASS_CLK_ID_VA_CORE_MCLK, true);
 		core_clock = prm_clk("Q6PRM TX core MCLK (19.2 MHz)", LPASS_CLK_ID_TX_CORE_MCLK, true);
-		npl_clock = prm_clk("Q6PRM TX NPL MCLK (19.2 MHz)", LPASS_CLK_ID_TX_CORE_NPL_MCLK, true);
-		return va_clock && core_clock && npl_clock;
+		/* (no NPL clock: SoundWire 1.7 has none, and mona's tree names none) */
+		return va_clock && core_clock;
 	}
 	if (!vote(LPASS_HW_MACRO_BLOCK, "LPASS_HW_MACRO") || !vote(LPASS_HW_DCODEC_BLOCK, "LPASS_HW_DCODEC")) {
 		return false;
@@ -504,10 +517,6 @@ static void
 clocks_off(void)
 {
 	if (mic_mona) {
-		if (npl_clock) {
-			(void)prm_clk("Q6PRM TX NPL MCLK off", LPASS_CLK_ID_TX_CORE_NPL_MCLK, false);
-			npl_clock = false;
-		}
 		if (core_clock) {
 			(void)prm_clk("Q6PRM TX core MCLK off", LPASS_CLK_ID_TX_CORE_MCLK, false);
 			core_clock = false;
@@ -516,14 +525,10 @@ clocks_off(void)
 			(void)prm_clk("Q6PRM VA core MCLK off", LPASS_CLK_ID_VA_CORE_MCLK, false);
 			va_clock = false;
 		}
-		if (voted[LPASS_HW_DCODEC_BLOCK]) {
-			(void)prm_core("Q6PRM dcodec unvote", Q6PRM_HW_CORE_ID_DCODEC, false);
-			voted[LPASS_HW_DCODEC_BLOCK] = false;
-		}
-		if (voted[LPASS_HW_MACRO_BLOCK]) {
-			(void)prm_core("Q6PRM macro unvote", Q6PRM_HW_CORE_ID_LPASS, false);
-			voted[LPASS_HW_MACRO_BLOCK] = false;
-		}
+		/*
+		 * The two votes for the LPASS's cores stay: the speakers' path (hakios.sound.c) asks for the same two from
+		 * the same port, the DSP does not count them, and giving them back here would stop a call's sound.
+		 */
 		return;
 	}
 	if (npl_clock) {
@@ -701,11 +706,13 @@ pins_restore(void)
 #define TX_FREQ_MCLK            0x090
 #define VA_MCLK_CONTROL         0x000
 #define VA_FS_CNT_CONTROL       0x004
+#define VA_SWR_CONTROL          0x008
 #define VA_TOP_CFG0             0x080
 
 #define SWRM_COMP_CFG                   0x0004
 #define SWRM_COMP_SW_RESET              0x0008
 #define SWRM_COMP_STATUS                0x0014
+#define SWRM_LINK_MANAGER_EE            0x0018
 #define SWRM_INTERRUPT_EN               0x0204
 #define SWRM_INTERRUPT_CLEAR            0x0208
 #define SWRM_CPU1_INTERRUPT_EN          0x0210
@@ -743,6 +750,13 @@ tx_clocks_on(void)
 	       put_bits(&va_macro, "FS_CNT_CONTROL (fs-gen)", VA_FS_CNT_CONTROL, 0x03, 0x03) &&
 	       put_bits(&va_macro, "FS_CNT_CONTROL (fs-gen)", VA_FS_CNT_CONTROL, 0x03, 0x01) &&
 	       put_bits(&va_macro, "TOP_CFG0 (fs-gen)", VA_TOP_CFG0, 0x02, 0x02) &&
+	       (mic_mona ?
+	       /* mona (lpass_cdc_va_macro_tx_va_mclk_enable()): the TX macro's clock, the SoundWire clock in the VA macro */
+	       put_bits(&tx_macro, "MCLK_CONTROL: on", TX_MCLK_CONTROL, 0x01, 0x01) &&
+	       put_bits(&tx_macro, "FS_CNT_CONTROL: on", TX_FS_CNT_CONTROL, 0x01, 0x01) &&
+	       put_bits(&va_macro, "SWR_CONTROL: reset", VA_SWR_CONTROL, 0x02, 0x02) &&
+	       put_bits(&va_macro, "SWR_CONTROL: clock on", VA_SWR_CONTROL, 0x01, 0x01) &&
+	       put_bits(&va_macro, "SWR_CONTROL: reset over", VA_SWR_CONTROL, 0x02, 0x00) :
 	       /*
 	        * tx_macro_mclk_enable(): "9.6 MHz MCLK" -- written as Android writes it; on the phone it reads
 	        * 0 back whether the macro's clock runs or not (Android never reads it)
@@ -753,7 +767,7 @@ tx_clocks_on(void)
 	       /* tx_macro_tx_va_mclk_enable(): the SoundWire clock, with the first reset */
 	       put_bits(&tx_macro, "SWR_CONTROL: reset", TX_SWR_CONTROL, 0x02, 0x02) &&
 	       put_bits(&tx_macro, "SWR_CONTROL: clock on", TX_SWR_CONTROL, 0x01, 0x01) &&
-	       put_bits(&tx_macro, "SWR_CONTROL: reset over", TX_SWR_CONTROL, 0x02, 0x00);
+	       put_bits(&tx_macro, "SWR_CONTROL: reset over", TX_SWR_CONTROL, 0x02, 0x00));
 }
 
 static void
@@ -763,10 +777,16 @@ tx_clocks_off(void)
 		return;
 	}
 	broken = false;
-	(void)put_bits(&tx_macro, "SWR_CONTROL: clock off", TX_SWR_CONTROL, 0x01, 0x00);
+	if (mic_mona) {
+		(void)put_bits(&va_macro, "SWR_CONTROL: clock off", VA_SWR_CONTROL, 0x01, 0x00);
+	} else {
+		(void)put_bits(&tx_macro, "SWR_CONTROL: clock off", TX_SWR_CONTROL, 0x01, 0x00);
+	}
 	(void)put_bits(&tx_macro, "FS_CNT_CONTROL: off", TX_FS_CNT_CONTROL, 0x01, 0x00);
 	(void)put_bits(&tx_macro, "MCLK_CONTROL: off", TX_MCLK_CONTROL, 0x01, 0x00);
-	(void)put(&tx_macro, "FREQ_MCLK: as at reset", TX_FREQ_MCLK, 0, 0);
+	if (!mic_mona) {
+		(void)put(&tx_macro, "FREQ_MCLK: as at reset", TX_FREQ_MCLK, 0, 0);
+	}
 	(void)put_bits(&va_macro, "TOP_CFG0 (fs-gen off)", VA_TOP_CFG0, 0x02, 0x00);
 	(void)put_bits(&va_macro, "FS_CNT_CONTROL (fs-gen off)", VA_FS_CNT_CONTROL, 0x03, 0x00);
 	(void)put_bits(&va_macro, "MCLK_CONTROL (fs-gen off)", VA_MCLK_CONTROL, 0x01, 0x00);
@@ -788,16 +808,21 @@ master_on(void)
 	uint32_t ssp = SWR_BUS_HZ * 2 / (SWR_ROWS * SWR_COLUMNS * SWR_FRAME_SYNC_HZ), cfg;
 	bool linked = false;
 
-	if (tx_hctl.base == 0) {
-		tx_hctl.base = ml_io_map(tx_hctl.phys, tx_hctl.size);
+	if (tx_swr.base == 0) {
+		tx_swr.base = ml_io_map(tx_swr.phys, tx_swr.size);
 	}
-	found_hctl = rd(tx_hctl.base + 0x0a8);
 	master_taken = true;
-	/* "SW workaround to gate hw_ctl for SWR version >= 1.6" */
-	if (!put(&tx_hctl, "HCTL: bit 1 cleared", 0x0a8, found_hctl & ~2u, 0x3)) {
-		return false;
+	if (hw->has_tx_hctl) {
+		if (tx_hctl.base == 0) {
+			tx_hctl.base = ml_io_map(tx_hctl.phys, tx_hctl.size);
+		}
+		found_hctl = rd(tx_hctl.base + 0x0a8);
+		/* "SW workaround to gate hw_ctl for SWR version >= 1.6" */
+		if (!put(&tx_hctl, "HCTL: bit 1 cleared", 0x0a8, found_hctl & ~2u, 0x3)) {
+			return false;
+		}
+		spin_us(505);
 	}
-	spin_us(505);
 	/* swrm_runtime_resume() */
 	if (!put(&tx_swr, "COMP_SW_RESET", SWRM_COMP_SW_RESET, 1, 0) || !put(&tx_swr, "COMP_SW_RESET", SWRM_COMP_SW_RESET, 1, 0) ||
 	    !put(&tx_swr, "MCP_BUS_CTRL", SWRM_MCP_BUS_CTRL, 1, 0)) {
@@ -810,7 +835,9 @@ master_on(void)
 	    !put(&tx_swr, "ENUMERATOR_CFG: auto", SWRM_ENUMERATOR_CFG, 1, 1) ||
 	    !put(&tx_swr, "MCP_CFG: 31 pings", SWRM_MCP_CFG, cfg, 0x3e0000) ||
 	    !put(&tx_swr, "CMD_FIFO_CFG: 3 retries", SWRM_CMD_FIFO_CFG, 3, 0xff) ||
-	    !put(&tx_swr, "MCP_BUS_CTRL", SWRM_MCP_BUS_CTRL, 2, 0) ||
+	    /* SoundWire 1.7 (mona): the link belongs to "execution environment" 1, and the clock's start bit is that one's */
+	    (mic_mona && !put(&tx_swr, "LINK_MANAGER_EE: 1", SWRM_LINK_MANAGER_EE, 1, 0)) ||
+	    !put(&tx_swr, "MCP_BUS_CTRL", SWRM_MCP_BUS_CTRL, mic_mona ? 2u << 1 : 2, 0) ||
 	    !put(&tx_swr, "COMP_CFG: interrupts as pulses", SWRM_COMP_CFG, 2, 0) ||
 	    !put(&tx_swr, "INTERRUPT_CLEAR", SWRM_INTERRUPT_CLEAR, 0xffffffff, 0) ||
 	    !put(&tx_swr, "INTERRUPT_EN", SWRM_INTERRUPT_EN, SWRM_INTERRUPT_STATUS_MASK, 0) ||
@@ -842,7 +869,9 @@ master_off(void)
 	(void)put(&tx_swr, "INTERRUPT_EN: none", SWRM_INTERRUPT_EN, 0, 0);
 	(void)put(&tx_swr, "CPU1_INTERRUPT_EN: none", SWRM_CPU1_INTERRUPT_EN, 0, 0);
 	(void)put(&tx_swr, "COMP_SW_RESET", SWRM_COMP_SW_RESET, 1, 0);
-	(void)put(&tx_hctl, "HCTL, as it was found", 0x0a8, found_hctl, 0x3);
+	if (hw->has_tx_hctl) {
+		(void)put(&tx_hctl, "HCTL, as it was found", 0x0a8, found_hctl, 0x3);
+	}
 	master_taken = false;
 }
 
@@ -972,6 +1001,14 @@ codec_look(void)
 #define WCD_INTR_LEVEL_0                0x3474
 #define WCD_EFUSE_REG_30                0x34ce
 #define WCD_TX_REQ_FB_CTL_0             0x34d0
+/* mona's WCD937x, where it differs (wcd937x-registers.h) */
+#define WCD937X_ANA_TX_CH3              0x3010
+#define WCD937X_ANA_TX_CH3_HPF          0x3011
+#define WCD937X_RDAC_HD2_CTL_L          0x3133
+#define WCD937X_RDAC_HD2_CTL_R          0x3136
+#define WCD937X_EFUSE_REG_16            0x34c0
+#define WCD937X_EFUSE_REG_17            0x34c1
+#define WCD937X_EFUSE_REG_29            0x34cd
 #define SWRS_SCP_CONTROL                0x0044
 #define SWRS_SCP_FRAME_CTRL_BANK(m)     (0x0060 + 0x10 * (m))
 #define SWRS_SCP_HOST_CLK_DIV2_CTL_BANK(m) (0x00e0 + 0x10 * (m))
@@ -1044,10 +1081,57 @@ to_all(uint16_t reg, uint8_t value)
 	note("mic: SoundWire, to all: %#06x <- %#04x\n", reg, value);
 }
 
+/* mona's codec: wcd937x_bind(), wcd937x_set_micbias_data(), wcd937x_init_reg() (Motorola's / LineageOS's wcd937x.c) */
+static bool
+codec_init_937x(void)
+{
+	uint8_t e16 = 0, e17 = 0, e29 = 0;
+	const uint8_t vout = (2800 - 1000) / 50;        /* the tree's qcom,cdc-micbias1..3-mv: 2800 */
+
+	if (!codec_put(WCD_INTR_LEVEL_0, 0, 0xff) || !codec_put(WCD_INTR_LEVEL_0 + 1, 0, 0xff) ||
+	    !codec_put(WCD_INTR_LEVEL_0 + 2, 0, 0xff) || !codec_bits(WCD_ANA_MICB1, 0x3f, vout) ||
+	    !codec_bits(WCD_ANA_MICB2, 0x3f, vout) || !codec_bits(WCD_ANA_MICB3, 0x3f, vout) ||
+	    !swr_read(codec_device, WCD937X_EFUSE_REG_16, &e16) || !swr_read(codec_device, WCD937X_EFUSE_REG_17, &e17) ||
+	    !swr_read(codec_device, WCD937X_EFUSE_REG_29, &e29) ||
+	    !codec_bits(WCD_SLEEP_CTL, 0x0e, (e16 == 2 || e17 > 9) ? e29 & 0x0e : 0x0e) ||
+	    !codec_bits(WCD_SLEEP_CTL, 0x80, 0x80)) {
+		return false;
+	}
+	sleep_ms(1);
+	if (!codec_bits(WCD_SLEEP_CTL, 0x40, 0x40)) {
+		return false;
+	}
+	sleep_ms(1);
+	if (!codec_bits(WCD_LDORXTX_CONFIG, 0x10, 0x00) || !codec_bits(WCD_BIAS_VBG_FINE_ADJ, 0xf0, 0x80) ||
+	    !codec_bits(WCD_ANA_BIAS, 0x80, 0x80) || !codec_bits(WCD_ANA_BIAS, 0x40, 0x40)) {
+		return false;
+	}
+	sleep_ms(10);
+	if (!codec_bits(WCD_ANA_BIAS, 0x40, 0x00) || !codec_bits(WCD_HPH_SURGE_HPHLR_SURGE_EN, 0xff, 0xd9) ||
+	    !codec_bits(WCD_MICB1_TEST_CTL_1, 0xff, 0xfa) || !codec_bits(WCD_MICB2_TEST_CTL_1, 0xff, 0xfa) ||
+	    !codec_bits(WCD_MICB3_TEST_CTL_1, 0xff, 0xfa) || !codec_bits(WCD_MICB1_TEST_CTL_2, 0x38, 0x00) ||
+	    !codec_bits(WCD_MICB2_TEST_CTL_2, 0x38, 0x00) || !codec_bits(WCD_MICB3_TEST_CTL_2, 0x38, 0x00)) {
+		return false;
+	}
+	if ((e16 == 1 || e16 == 2) && !codec_bits(WCD_BIAS_VBG_FINE_ADJ, 0xf0, 0xb0)) {
+		return false;
+	}
+	if (e16 == 2 && (!codec_bits(WCD937X_RDAC_HD2_CTL_L, 0x1f, 0x04) || !codec_bits(WCD937X_RDAC_HD2_CTL_R, 0x1f, 0x04) ||
+	    !codec_bits(WCD_HPH_NEW_INT_RDAC_GAIN_CTL, 0xf0, 0x50))) {
+		return false;
+	}
+	say("mic: the codec is set up as wcd937x_init_reg() sets it up (efuses 16, 17, 29: %#x %#x %#x)\n", e16, e17, e29);
+	return true;
+}
+
 /* wcd938x_bind(), wcd938x_set_micbias_data(), wcd938x_init_reg() */
 static bool
 codec_init(void)
 {
+	if (mic_mona) {
+		return codec_init_937x();
+	}
+
 	uint8_t efuse = 0;
 	/* the tree's qcom,cdc-micbias1..4-mv: 2750 mV, (2750 - 1000) / 50 */
 	const uint8_t vout = (2750 - 1000) / 50;
@@ -1113,7 +1197,12 @@ static uint32_t test_bits;              /* boot-arg mic_test=N (tests): 1 no mic
 static bool
 port_config(uint8_t bank, bool first)
 {
-	uint8_t codec_interval = main_timing ? 7 : 3, master_interval = 7;
+	/*
+	 * mona: ADC1's port as LineageOS has it while it records at a 9.6 MHz bus (swrm_reg_dump: DP_PORT_CTRL 0x1000103):
+	 * both sides sample interval 3, offset 1, lane 0 (the tree's qcom,swr-tx-port-params, use case 0).
+	 */
+	uint8_t codec_interval = main_timing && !mic_mona ? 7 : 3, master_interval = mic_mona ? 3 : 7;
+	uint8_t offset = mic_mona ? 1 : 0, lane = mic_mona ? 0 : 1;
 
 	/* the codec's side (swrm_apply_port_config() first: the devices' clock halved in that bank) */
 	if (first) {
@@ -1126,17 +1215,18 @@ port_config(uint8_t bank, bool first)
 	write_id = write_id < 14 ? write_id + 1 : 0;
 	swr_write(codec_device, SWRS_DP_SAMPLE_CONTROL_2_BANK(0, bank), 0, write_id);
 	write_id = write_id < 14 ? write_id + 1 : 0;
-	swr_write(codec_device, SWRS_DP_OFFSET_CONTROL_1_BANK(0, bank), 0, write_id);
+	swr_write(codec_device, SWRS_DP_OFFSET_CONTROL_1_BANK(0, bank), offset, write_id);
 	write_id = write_id < 14 ? write_id + 1 : 0;
 	swr_write(codec_device, SWRS_DP_OFFSET_CONTROL_2_BANK(0, bank), 0, write_id);
 	write_id = write_id < 14 ? write_id + 1 : 0;
-	swr_write(codec_device, SWRS_DP_LANE_CONTROL_BANK(0, bank), 1, write_id);
-	note("mic: the codec's data port 1, bank %u: channel 1 on, sample interval %u, offsets 0 0, lane 1\n", bank, codec_interval);
+	swr_write(codec_device, SWRS_DP_LANE_CONTROL_BANK(0, bank), lane, write_id);
+	note("mic: the codec's data port 1, bank %u: channel 1 on, sample interval %u, offsets %u 0, lane %u\n", bank,
+	    codec_interval, offset, lane);
 	/* the master's port 1 */
-	return put(&tx_swr, "DP_PORT_CTRL (port 1): channel 1, offsets 0 0, interval 7", SWRM_DP_PORT_CTRL_BANK(1, bank),
-	           0x01u << 24 | 0u << 16 | 0u << 8 | master_interval, 0xffffffff) &&
+	return put(&tx_swr, "DP_PORT_CTRL (port 1): channel 1, its offsets and interval", SWRM_DP_PORT_CTRL_BANK(1, bank),
+	           0x01u << 24 | 0u << 16 | (uint32_t)offset << 8 | master_interval, 0xffffffff) &&
 	       put(&tx_swr, "DP_SAMPLECTRL2 (port 1)", SWRM_DP_SAMPLECTRL2_BANK(1, bank), 0, 0xff) &&
-	       put(&tx_swr, "DP_PORT_CTRL_2 (port 1): lane 1", SWRM_DP_PORT_CTRL_2_BANK(1, bank), 1, 0xff) &&
+	       put(&tx_swr, "DP_PORT_CTRL_2 (port 1): the lane", SWRM_DP_PORT_CTRL_2_BANK(1, bank), lane, 0xff) &&
 	       /* (it reads 0 back on the phone whatever is written; Android writes it and never reads it) */
 	       put(&tx_swr, "DP_PORT_HCTRL (port 1): hstop 15, hstart 0", SWRM_DP_PORT_HCTRL_BANK(1, bank), 0xf0, 0);
 }
@@ -1153,7 +1243,7 @@ datapath_on(void)
 		return false;
 	}
 	bank = (current & 0x40) ? 0 : 1;
-	if (!codec_bits(WCD_SWR_TX_CLK_RATE, bank ? 0xf0 : 0x0f, (uint8_t)(bank ? rate << 4 : rate))) {
+	if (!mic_mona && !codec_bits(WCD_SWR_TX_CLK_RATE, bank ? 0xf0 : 0x0f, (uint8_t)(bank ? rate << 4 : rate))) {
 		return false;
 	}
 	/* swrm_slvdev_datapath_control() */
@@ -1178,7 +1268,7 @@ datapath_on(void)
 		return false;
 	}
 	/* and the codec's rate in the other bank */
-	if (!codec_bits(WCD_SWR_TX_CLK_RATE, bank ? 0x0f : 0xf0, (uint8_t)(bank ? rate : rate << 4))) {
+	if (!mic_mona && !codec_bits(WCD_SWR_TX_CLK_RATE, bank ? 0x0f : 0xf0, (uint8_t)(bank ? rate : rate << 4))) {
 		return false;
 	}
 	/* (what the codec's port says it is set to, both banks; its interrupts) */
@@ -1211,6 +1301,23 @@ datapath_on(void)
 static bool
 adc1_on(void)
 {
+	if (mic_mona) {
+		/*
+		 * mona: "MIC BIAS1", then ADC1 (wcd937x_codec_enable_adc(), wcd937x_enable_req()); the values are also what
+		 * the codec holds while LineageOS records (device-evidence/mic-regs/wcd937x-active.txt)
+		 */
+		return codec_bits(WCD_CDC_DIG_CLK_CTL, 0xf0, 0xf0) && codec_bits(WCD_CDC_ANA_CLK_CTL, 0x10, 0x10) &&
+		       codec_bits(WCD_MICB1_TEST_CTL_2, 0x01, 0x01) && codec_bits(WCD_MICB2_TEST_CTL_2, 0x01, 0x01) &&
+		       codec_bits(WCD_MICB3_TEST_CTL_2, 0x01, 0x01) &&
+		       codec_bits(WCD_ANA_MICB1, 0xc0, (test_bits & 1) ? 0x00 : 0x40) &&
+		       codec_bits(WCD_ANA_TX_CH1, 0x1f, 8) &&   /* "ADC1 Volume" 8 */
+		       codec_bits(WCD_CDC_ANA_CLK_CTL, 0x08, 0x08) &&
+		       codec_bits(WCD_CDC_REQ_CTL, 0x02, 0x02) && codec_bits(WCD_CDC_REQ_CTL, 0x01, 0x00) &&
+		       codec_bits(WCD_ANA_TX_CH2, 0x40, 0x40) && codec_bits(WCD937X_ANA_TX_CH3_HPF, 0x40, 0x40) &&
+		       codec_bits(WCD_CDC_DIG_CLK_CTL, 0x70, 0x70) && codec_bits(WCD_ANA_TX_CH1, 0x80, 0x80) &&
+		       codec_bits(WCD_ANA_TX_CH2, 0x40, (test_bits & 2) ? 0x40 : 0x00) &&
+		       codec_bits(WCD_ANA_TX_CH2, 0x80, 0x80) && codec_bits(WCD937X_ANA_TX_CH3, 0x80, 0x80);
+	}
 	return codec_bits(WCD_CDC_DIG_CLK_CTL, 0xf0, 0xf0) && codec_bits(WCD_CDC_ANA_CLK_CTL, 0x10, 0x10) &&
 	       codec_bits(WCD_CDC_ANA_TX_CLK_CTL, 0x01, 0x01) && codec_bits(WCD_MICB1_TEST_CTL_2, 0x01, 0x01) &&
 	       codec_bits(WCD_MICB2_TEST_CTL_2, 0x01, 0x01) && codec_bits(WCD_MICB3_TEST_CTL_2, 0x01, 0x01) &&
@@ -1229,12 +1336,13 @@ adc1_on(void)
 #define TX_SWR_MIC0_CTL                 0x0d0
 #define TX_SWR_MIC1_CTL                 0x0d4
 #define TX_SWR_MIC2_CTL                 0x0c0
-#define TX_ADC_MUX1_CFG0                0x108
-#define TX_ADC_MUX1_CFG1                0x10c
-#define TX1_PATH_CTL                    0x480
-#define TX1_PATH_CFG0                   0x484
-#define TX1_VOL_CTL                     0x48c
-#define TX1_PATH_SEC2                   0x498
+static uint32_t decimator = 1;          /* redwood records through DEC1, mona through DEC0 (hakios_mic_dsp_up()) */
+#define TX_ADC_MUX_CFG0                 (0x100 + 8 * decimator)
+#define TX_ADC_MUX_CFG1                 (0x104 + 8 * decimator)
+#define TX_PATH_CTL                     (0x400 + 0x80 * decimator)
+#define TX_PATH_CFG0                    (0x404 + 0x80 * decimator)
+#define TX_VOL_CTL                      (0x40c + 0x80 * decimator)
+#define TX_PATH_SEC2                    (0x418 + 0x80 * decimator)
 
 #define VA_CORE_ID_0                    0x0c0
 #define VA_CORE_ID_1                    0x0c4
@@ -1248,10 +1356,17 @@ static bool dec_taken, va_mic_taken;
 static unsigned bolero_version;         /* 20 or 21: the digital codec's own core ID (bolero_soc_codec_probe()) */
 static uint8_t hpf_cut_off;             /* the decimator's high-pass filter as it was found */
 
-static const uint32_t dec_regs[] = {
-	TX_TOP_CSR_SWR_CTRL, TX_SWR_MIC0_CTL, TX_SWR_MIC1_CTL, TX_SWR_MIC2_CTL, TX_SWR_MIC2_CTL + 4, TX_SWR_MIC2_CTL + 8,
-	TX_SWR_MIC2_CTL + 12, TX_ADC_MUX1_CFG0, TX_ADC_MUX1_CFG1, TX1_PATH_CTL,
-};
+#define DEC_REGS                        10
+static uint32_t
+dec_reg(size_t i)
+{
+	const uint32_t regs[DEC_REGS] = {
+		TX_TOP_CSR_SWR_CTRL, TX_SWR_MIC0_CTL, TX_SWR_MIC1_CTL, TX_SWR_MIC2_CTL, TX_SWR_MIC2_CTL + 4, TX_SWR_MIC2_CTL + 8,
+		TX_SWR_MIC2_CTL + 12, TX_ADC_MUX_CFG0, TX_ADC_MUX_CFG1, TX_PATH_CTL,
+	};
+
+	return regs[i];
+}
 
 /*
  * Which bolero this is: its core ID, as bolero_soc_codec_probe() reads it (01 0F: 2.0, 02 0E: 2.1),
@@ -1264,9 +1379,10 @@ bolero_look(void)
 {
 	uint32_t id0 = get(&va_macro, "CORE_ID_0", VA_CORE_ID_0) & 0xff, id1 = get(&va_macro, "CORE_ID_1", VA_CORE_ID_1) & 0xff;
 
-	bolero_version = id0 == 0x01 && id1 == 0x0f ? 20 : id0 == 0x02 && id1 == 0x0e ? 21 : 0;
-	say("mic: the digital codec is bolero %s\n", bolero_version == 20 ? "2.0" : bolero_version == 21 ? "2.1" : "OF AN UNKNOWN VERSION");
-	if (bolero_version != 21) {
+	bolero_version = id0 == 0x01 && id1 == 0x0f ? 20 : id0 == 0x02 && id1 == 0x0e ? 21 : id0 == 0x02 && id1 == 0x0f ? 22 : 0;
+	say("mic: the digital codec is bolero %s\n", bolero_version == 20 ? "2.0" : bolero_version == 21 ? "2.1" :
+	    bolero_version == 22 ? "2.2" : "OF AN UNKNOWN VERSION");
+	if (bolero_version < 21) {
 		return bolero_version == 20;
 	}
 	for (unsigned i = 0; i < 3; i++) {
@@ -1284,38 +1400,38 @@ dec1_on(void)
 {
 	uint32_t cfg0;
 
-	for (size_t i = 0; i < sizeof(dec_regs) / sizeof(dec_regs[0]); i++) {
-		found_dec[i] = get(&tx_macro, "(as found)", dec_regs[i]);
+	for (size_t i = 0; i < DEC_REGS; i++) {
+		found_dec[i] = get(&tx_macro, "(as found)", dec_reg(i));
 	}
 	dec_taken = true;
-	if (!put_bits(&tx_macro, "TX1_TX_PATH_CFG0: an analog mic", TX1_PATH_CFG0, 0x80, 0x00) ||
-	    !put_bits(&tx_macro, smic_input == 1 ? "ADC_MUX1_CFG0: SWR_MIC0" : "ADC_MUX1_CFG0: ANOTHER INPUT (mic_input)", TX_ADC_MUX1_CFG0,
+	if (!put_bits(&tx_macro, "TX_PATH_CFG0: an analog mic", TX_PATH_CFG0, 0x80, 0x00) ||
+	    !put_bits(&tx_macro, smic_input == 1 ? "ADC_MUX_CFG0: SWR_MIC0" : "ADC_MUX_CFG0: ANOTHER INPUT (mic_input)", TX_ADC_MUX_CFG0,
 	    0x0f, smic_input & 0x0f) ||
-	    !put_bits(&tx_macro, "ADC_MUX1_CFG1: SWR_MIC", TX_ADC_MUX1_CFG1, 0x03, 0x01) ||
-	    !put_bits(&tx_macro, "TX1_TX_PATH_CTL: 48 kHz", TX1_PATH_CTL, 0x0f, 0x04) ||
+	    !put_bits(&tx_macro, "ADC_MUX_CFG1: SWR_MIC", TX_ADC_MUX_CFG1, 0x03, 0x01) ||
+	    !put_bits(&tx_macro, "TX_PATH_CTL: 48 kHz", TX_PATH_CTL, 0x0f, 0x04) ||
 	    /* PRE_PMU: the decimator's mode (0), its PGA muted */
-	    !put_bits(&tx_macro, "TX1_TX_PATH_CFG0: mode 0", TX1_PATH_CFG0, 0x06, 0x00) ||
-	    !put_bits(&tx_macro, "TX1_TX_PATH_CTL: muted", TX1_PATH_CTL, 0x10, 0x10) ||
+	    !put_bits(&tx_macro, "TX_PATH_CFG0: mode 0", TX_PATH_CFG0, 0x06, 0x00) ||
+	    !put_bits(&tx_macro, "TX_PATH_CTL: muted", TX_PATH_CTL, 0x10, 0x10) ||
 	    /* POST_PMU: on; the high-pass filter at 150 Hz while it settles */
-	    !put_bits(&tx_macro, "TX1_TX_PATH_CTL: on", TX1_PATH_CTL, 0x20, 0x20)) {
+	    !put_bits(&tx_macro, "TX_PATH_CTL: on", TX_PATH_CTL, 0x20, 0x20)) {
 		return false;
 	}
-	cfg0 = get(&tx_macro, "TX1_TX_PATH_CFG0", TX1_PATH_CFG0);
+	cfg0 = get(&tx_macro, "TX_PATH_CFG0", TX_PATH_CFG0);
 	hpf_cut_off = (cfg0 & 0x60) >> 5;
-	if (hpf_cut_off != 2 && !put_bits(&tx_macro, "TX1_TX_PATH_CFG0: high-pass 150 Hz", TX1_PATH_CFG0, 0x60, 2u << 5)) {
+	if (hpf_cut_off != 2 && !put_bits(&tx_macro, "TX_PATH_CFG0: high-pass 150 Hz", TX_PATH_CFG0, 0x60, 2u << 5)) {
 		return false;
 	}
 	if (hpf_cut_off != 2) {
-		if (!put_bits(&tx_macro, "TX1_TX_PATH_SEC2: filter gate", TX1_PATH_SEC2, 0x03, 0x02)) {
+		if (!put_bits(&tx_macro, "TX_PATH_SEC2: filter gate", TX_PATH_SEC2, 0x03, 0x02)) {
 			return false;
 		}
 		sleep_ms(6);
-		if (!put_bits(&tx_macro, "TX1_TX_PATH_SEC2", TX1_PATH_SEC2, 0x02, 0x00)) {
+		if (!put_bits(&tx_macro, "TX_PATH_SEC2", TX_PATH_SEC2, 0x02, 0x00)) {
 			return false;
 		}
 	}
 	/* the gain, written again after the decimator is on ("TX_DEC1 Volume" 84: 0 dB) */
-	if (!put(&tx_macro, "TX1_TX_VOL_CTL: 0 dB", TX1_VOL_CTL, get(&tx_macro, "TX1_TX_VOL_CTL", TX1_VOL_CTL), 0xff)) {
+	if (!put(&tx_macro, "TX_VOL_CTL: 0 dB", TX_VOL_CTL, get(&tx_macro, "TX_VOL_CTL", TX_VOL_CTL), 0xff)) {
 		return false;
 	}
 	if (bolero_version != 20) {
@@ -1335,7 +1451,7 @@ dec1_on(void)
 static bool
 dec1_unmute(void)
 {
-	return put_bits(&tx_macro, "TX1_TX_PATH_CTL: unmuted", TX1_PATH_CTL, 0x10, 0x00);
+	return put_bits(&tx_macro, "TX_PATH_CTL: unmuted", TX_PATH_CTL, 0x10, 0x00);
 }
 
 /* after TX_MACRO_AMIC_HPF_DELAY_MS: the codec's hold on ADC1 let go, the filter back to where it was */
@@ -1343,9 +1459,9 @@ static bool
 dec1_settled(void)
 {
 	return codec_bits(WCD_ANA_TX_CH2, 0x40, (test_bits & 2) ? 0x40 : 0x00) &&
-	       put_bits(&tx_macro, "TX1_TX_PATH_CFG0: high-pass as it was", TX1_PATH_CFG0, 0x60, (uint32_t)hpf_cut_off << 5) &&
-	       put_bits(&tx_macro, "TX1_TX_PATH_SEC2: filter gate", TX1_PATH_SEC2, 0x03, 0x02) &&
-	       (spin_us(21), put_bits(&tx_macro, "TX1_TX_PATH_SEC2", TX1_PATH_SEC2, 0x03, 0x01));
+	       put_bits(&tx_macro, "TX_PATH_CFG0: high-pass as it was", TX_PATH_CFG0, 0x60, (uint32_t)hpf_cut_off << 5) &&
+	       put_bits(&tx_macro, "TX_PATH_SEC2: filter gate", TX_PATH_SEC2, 0x03, 0x02) &&
+	       (spin_us(21), put_bits(&tx_macro, "TX_PATH_SEC2", TX_PATH_SEC2, 0x03, 0x01));
 }
 
 static void
@@ -1355,10 +1471,10 @@ dec1_off(void)
 		return;
 	}
 	broken = false;
-	(void)put_bits(&tx_macro, "TX1_TX_PATH_CTL: muted", TX1_PATH_CTL, 0x10, 0x10);
-	(void)put_bits(&tx_macro, "TX1_TX_PATH_CTL: off", TX1_PATH_CTL, 0x20, 0x00);
-	for (size_t i = 0; i < sizeof(dec_regs) / sizeof(dec_regs[0]); i++) {
-		(void)put(&tx_macro, "(put back as found)", dec_regs[i], found_dec[i], 0);
+	(void)put_bits(&tx_macro, "TX_PATH_CTL: muted", TX_PATH_CTL, 0x10, 0x10);
+	(void)put_bits(&tx_macro, "TX_PATH_CTL: off", TX_PATH_CTL, 0x20, 0x00);
+	for (size_t i = 0; i < DEC_REGS; i++) {
+		(void)put(&tx_macro, "(put back as found)", dec_reg(i), found_dec[i], 0);
 	}
 	dec_taken = false;
 }
@@ -1827,10 +1943,358 @@ listen(bool for_ios)
 	}
 }
 
+/* ---- mona AudioReach GPR capture path (handset-mic / amic1 replay) ------------------------------- */
+#define MONA_MIC_GPR_PORT       0x2012u
+#define MONA_MIC_APM_IID        0x00000001u
+#define MONA_MIC_APM_OPEN       0x01001000u
+#define MONA_MIC_APM_PREPARE    0x01001001u
+#define MONA_MIC_APM_START      0x01001002u
+#define MONA_MIC_APM_STOP       0x01001003u
+#define MONA_MIC_APM_CLOSE      0x01001004u
+#define MONA_MIC_APM_SET_CFG    0x01001006u
+#define MONA_MIC_APM_MAP        0x0100100cu
+#define MONA_MIC_APM_UNMAP      0x0100100du
+#define MONA_MIC_APM_MAP_RSP    0x02001001u
+#define MONA_MIC_RD_CMD         0x0400100bu
+#define MONA_MIC_RD_RSP         0x05001005u
+/*
+ * Bits 31 and 30 must be clear: hakios.sound.c's handler, asked first, takes every reply with one of them for its
+ * own (WRITE_TOKEN, READ_TOKEN). With 0x4d494300 it took all of the microphone's.
+ */
+#define MONA_MIC_RD_TOKEN       0x0d494300u
+#define MONA_MIC_BUFS           4u
+#define MONA_MIC_BUF_BYTES      1920u   /* 20 ms @ 48 kHz mono S16_LE */
+#define MONA_MIC_BUF_STRIDE     4096u
+#define MONA_MIC_OOB_OFF        0x8000u /* inside 64 KB MIC_BYTES */
+#define MONA_MIC_OOB_BYTES      0x8000u
+
+static uintptr_t mona_mem;
+static uint64_t mona_iova;
+static uint32_t mona_mem_bytes;
+static uint32_t mona_buf_handle, mona_oob_handle;
+static bool mona_mem_got, mona_buf_mapped, mona_oob_mapped;
+static bool mona_graph_open, mona_graph_started;
+static volatile uint32_t mona_rd_ready;
+static uint32_t mona_rd_size[MONA_MIC_BUFS], mona_rd_status[MONA_MIC_BUFS];
+static uint32_t mona_rd_back, mona_rd_err, mona_rd_refused;
+
+static bool
+mona_gpr_cmd(const char *what, uint32_t dst, uint32_t opcode, const void *pay, uint32_t len,
+    uint32_t expect_op, struct hakios_apr_answer *out)
+{
+	struct hakios_apr_answer ans;
+
+	if (!hakios_adsp_gpr(MONA_MIC_GPR_PORT, dst, 0, opcode, pay, len, APR_WAIT_MS, &ans)) {
+		say("mic: mona %s: no GPR answer\n", what);
+		return false;
+	}
+	if (expect_op != 0 && ans.opcode != expect_op) {
+		say("mic: mona %s: unexpected opcode %#x (want %#x)\n", what, ans.opcode, expect_op);
+		return false;
+	}
+	if (expect_op == 0 && ans.length >= 8 && ans.words[1] != 0) {
+		say("mic: mona %s: DSP error %#x (op %#x)\n", what, ans.words[1], ans.words[0]);
+		return false;
+	}
+	if (out) {
+		*out = ans;
+	}
+	return true;
+}
+
+static bool
+mona_gpr_oob(const char *what, uint32_t opcode, uint32_t at, const uint32_t *words, uint32_t bytes)
+{
+	uint8_t *dst = (uint8_t *)(mona_mem + MONA_MIC_OOB_OFF + at);
+	uint64_t iova = mona_iova + MONA_MIC_OOB_OFF + at;
+	struct {
+		uint32_t lsw, msw, handle, size;
+	} __attribute__((packed)) hdr = { (uint32_t)iova, (uint32_t)(iova >> 32), mona_oob_handle, bytes };
+
+	if (at + bytes > MONA_MIC_OOB_BYTES) {
+		say("mic: mona %s: %u bytes overflow OOB\n", what, bytes);
+		return false;
+	}
+	memcpy(dst, words, bytes);
+	for (vm_offset_t line = (vm_offset_t)dst & ~63ul; line < (vm_offset_t)dst + bytes; line += 64) {
+		__asm__ volatile ("dc cvac, %0" : : "r" (line));
+	}
+	__asm__ volatile ("dsb sy");
+	return mona_gpr_cmd(what, MONA_MIC_APM_IID, opcode, &hdr, sizeof(hdr), 0, NULL);
+}
+
+static bool
+mona_gpr_sgs(const char *what, uint32_t opcode, const uint32_t *sg, uint32_t n)
+{
+	uint32_t psz = 4 + 4 * n, padded = (psz + 7) & ~7u;
+	uint32_t p[8 + 8] = { 0, 0, 0, 16 + padded, MONA_MIC_APM_IID, 0x08001005u, psz, 0, n };
+
+	for (uint32_t i = 0; i < n; i++) {
+		p[9 + i] = sg[i];
+	}
+	return mona_gpr_cmd(what, MONA_MIC_APM_IID, opcode, p, 32 + padded, 0, NULL);
+}
+
+static bool
+mona_mic_event(uint32_t src_port, uint32_t dest_port, uint32_t opcode, uint32_t token,
+    const uint32_t *words, uint32_t bytes)
+{
+	unsigned idx;
+
+	(void)src_port;
+	if (dest_port != MONA_MIC_GPR_PORT || (token & 0xffffff00u) != MONA_MIC_RD_TOKEN) {
+		return false;
+	}
+	if (opcode != MONA_MIC_RD_RSP) {
+		/* (a read refused outright comes back as a command's plain answer: the opcode, the status) */
+		if (mona_rd_refused++ == 0) {
+			say("mic: mona: a read was refused: opcode %#x, %#x %#x\n", opcode, bytes >= 4 ? words[0] : 0,
+			    bytes >= 8 ? words[1] : 0);
+		}
+		return true;
+	}
+	idx = token & 0xffu;
+	if (idx >= MONA_MIC_BUFS) {
+		return true;
+	}
+	mona_rd_status[idx] = bytes >= 4 ? words[0] : 1u;
+	mona_rd_size[idx] = bytes >= 20 ? words[4] : 0u;      /* (status, address, handle, size) */
+	OSBitOrAtomic(1u << idx, &mona_rd_ready);
+	return true;
+}
+
+static void
+mona_rd_submit(unsigned i)
+{
+	vm_offset_t at = mona_mem + MONA_MIC_BUF_STRIDE * i;
+	uint64_t iova = mona_iova + MONA_MIC_BUF_STRIDE * i;
+	uint32_t cmd[8] = { (uint32_t)iova, (uint32_t)(iova >> 32), mona_buf_handle, MONA_MIC_BUF_BYTES, 0, 0, 0, 0 };
+
+	for (vm_offset_t line = at; line < at + MONA_MIC_BUF_STRIDE; line += 64) {
+		__asm__ volatile ("dc civac, %0" : : "r" (line));
+	}
+	__asm__ volatile ("dsb sy");
+	(void)hakios_adsp_gpr(MONA_MIC_GPR_PORT, MIC_RP_RD_SHMEM_IID, MONA_MIC_RD_TOKEN | i,
+	    MONA_MIC_RD_CMD, cmd, sizeof(cmd), 0, NULL);
+}
+
+/*
+ * The parameters Android sends in the packets themselves, between the graph's calibration and PREPARE (a trace of
+ * the HAL's writes: device-evidence/mic-regs/hal-record.st). It records two microphones, channels 0 and 2 (mask 5);
+ * here it is one, channel 0 (DEC0).
+ */
+struct mona_param {
+	const char *what;
+	uint32_t miid, pid, size;
+	uint32_t data[8];
+};
+static const struct mona_param mona_params[] = {
+	{ "output format: 48 kHz, 16 bits, one channel", 0x46f9, 0x08001024, 10, { 48000, 0x00010010, 1 } },
+	{ "the DMA's format: 48 kHz, 16 bits, one channel", MIC_RP_DMA_SRC_IID, 0x08001017, 12, { 48000, 0x00010010, 1 } },
+	/* LPAIF_RXTX, interface 4 (TX_CDC_DMA_TX_3), channel mask */
+	{ "the DMA's interface: TX_CDC_DMA_TX_3", MIC_RP_DMA_SRC_IID, 0x08001063, 12, { 1, 4, 1 } },
+	{ "PCM format", 0x46f5, 0x08001008, 29, { 1, 0x09001000, 17, 0x00010010, 0x000f0010, 0x00010001, 0x00010000, 1 } },
+	{ "0x800136b", 0x46f5, 0x0800136b, 12, { 1, 0x380, 0 } },
+	{ "PCM format", 0x46f4, 0x08001008, 29, { 1, 0x09001000, 17, 0x00010010, 0x000f0010, 0x00010001, 0x00010000, 1 } },
+};
+
+static bool
+mona_gpr_params(void)
+{
+	for (size_t i = 0; i < sizeof(mona_params) / sizeof(mona_params[0]); i++) {
+		const struct mona_param *m = &mona_params[i];
+		uint32_t padded = (m->size + 7) & ~7u, p[8 + 8] = { 0, 0, 0, 16 + padded, m->miid, m->pid, m->size, 0 };
+
+		memcpy(&p[8], m->data, padded);
+		if (!mona_gpr_cmd(m->what, m->miid, MONA_MIC_APM_SET_CFG, p, 32 + padded, 0, NULL)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool
+mona_mic_dsp_on(void)
+{
+	struct {
+		uint16_t pool, regions;
+		uint32_t property, low, high, size;
+	} __attribute__((packed)) map;
+	struct hakios_apr_answer ans;
+
+	if (!hakios_audio_dsp_memory(&mona_mem, &mona_iova, &mona_mem_bytes) ||
+	    mona_mem_bytes < MONA_MIC_OOB_OFF + MONA_MIC_OOB_BYTES) {
+		say("mic: mona: DSP shared memory unavailable (%u B)\n", mona_mem_bytes);
+		return false;
+	}
+	mona_mem_got = true;
+	hakios_adsp_gpr_events_second(mona_mic_event);
+
+	map.pool = 3;
+	map.regions = 1;
+	map.property = 0;
+	map.low = (uint32_t)mona_iova;
+	map.high = (uint32_t)(mona_iova >> 32);
+	map.size = MONA_MIC_BUFS * MONA_MIC_BUF_STRIDE;
+	if (!mona_gpr_cmd("map capture bufs", MONA_MIC_APM_IID, MONA_MIC_APM_MAP, &map, sizeof(map),
+	    MONA_MIC_APM_MAP_RSP, &ans)) {
+		return false;
+	}
+	mona_buf_handle = ans.words[0];
+	mona_buf_mapped = true;
+
+	map.low = (uint32_t)(mona_iova + MONA_MIC_OOB_OFF);
+	map.high = (uint32_t)((mona_iova + MONA_MIC_OOB_OFF) >> 32);
+	map.size = MONA_MIC_OOB_BYTES;
+	if (!mona_gpr_cmd("map OOB bufs", MONA_MIC_APM_IID, MONA_MIC_APM_MAP, &map, sizeof(map),
+	    MONA_MIC_APM_MAP_RSP, &ans)) {
+		return false;
+	}
+	mona_oob_handle = ans.words[0];
+	mona_oob_mapped = true;
+
+	if (!mona_gpr_oob("GRAPH_OPEN (handset-mic)", MONA_MIC_APM_OPEN, 0x0000u, mic_rp_open, MIC_RP_OPEN_BYTES)) {
+		return false;
+	}
+	mona_graph_open = true;
+	/* Best-effort cfg1 (contains graph calibration; ignore if DSP refuses an optional module) */
+	(void)mona_gpr_oob("SET_CFG1 (handset-mic)", MONA_MIC_APM_SET_CFG, 0x1000u, mic_rp_cfg1, MIC_RP_CFG1_BYTES);
+	if (!mona_gpr_params() || !mona_gpr_sgs("PREPARE", MONA_MIC_APM_PREPARE, mic_rp_sgs, 3) ||
+	    !mona_gpr_sgs("START", MONA_MIC_APM_START, mic_rp_sgs, 3)) {
+		return false;
+	}
+	mona_graph_started = true;
+	/* (after START, as Android sends it) */
+	(void)mona_gpr_oob("SET_CFG2 (RD_SHMEM)", MONA_MIC_APM_SET_CFG, 0x2000u, mic_rp_cfg2, MIC_RP_CFG2_BYTES);
+	mona_rd_ready = 0;
+	mona_rd_back = mona_rd_err = mona_rd_refused = 0;
+	for (unsigned i = 0; i < MONA_MIC_BUFS; i++) {
+		mona_rd_submit(i);
+	}
+	say("mic: mona AudioReach handset-mic graph STARTED (RD_SHMEM %#x, %u x %u B)\n",
+	    MIC_RP_RD_SHMEM_IID, MONA_MIC_BUFS, MONA_MIC_BUF_BYTES);
+	return true;
+}
+
+static void
+mona_mic_dsp_off(void)
+{
+	if (mona_graph_started) {
+		(void)mona_gpr_sgs("STOP", MONA_MIC_APM_STOP, mic_rp_sgs, 3);
+		mona_graph_started = false;
+	}
+	if (mona_graph_open) {
+		(void)mona_gpr_sgs("CLOSE", MONA_MIC_APM_CLOSE, mic_rp_sgs, 3);
+		mona_graph_open = false;
+	}
+	if (mona_oob_mapped) {
+		uint32_t h = mona_oob_handle;
+		(void)mona_gpr_cmd("unmap OOB", MONA_MIC_APM_IID, MONA_MIC_APM_UNMAP, &h, sizeof(h), 0, NULL);
+		mona_oob_mapped = false;
+	}
+	if (mona_buf_mapped) {
+		uint32_t h = mona_buf_handle;
+		(void)mona_gpr_cmd("unmap capture", MONA_MIC_APM_IID, MONA_MIC_APM_UNMAP, &h, sizeof(h), 0, NULL);
+		mona_buf_mapped = false;
+	}
+	if (mona_mem_got) {
+		hakios_adsp_gpr_events_second(NULL);
+		hakios_audio_dsp_memory_put();
+		mona_mem_got = false;
+	}
+}
+
+static void
+mona_mic_listen(bool for_ios)
+{
+	uint64_t began = now_us(), end = began + (uint64_t)mic_secs * 1000000ull;
+	bool unmuted = false, settled = false;
+	uint32_t frames = 0, peak = 0, secs = 0;
+	uint64_t sq = 0;
+
+	while (!stopping && (for_ios ? ios_wants : now_us() < end)) {
+		UInt32 ready = mona_rd_ready;
+		uint64_t elapsed_ms = (now_us() - began) / 1000;
+
+		if (!unmuted && elapsed_ms >= 100) {            /* LPASS_CDC_TX_MACRO_AMIC_UNMUTE_DELAY_MS */
+			unmuted = dec1_unmute();
+		}
+		if (!settled && elapsed_ms >= 300) {            /* LPASS_CDC_TX_MACRO_AMIC_HPF_DELAY_MS */
+			settled = dec1_settled();
+		}
+		if (broken) {
+			break;
+		}
+		if (elapsed_ms > 1500 && mona_rd_back == 0) {
+			say("mic: mona: NO READ HAS COME BACK in 1.5 s\n");
+			broken = true;
+			break;
+		}
+		if (ready == 0) {
+			sleep_ms(5);
+			continue;
+		}
+		OSBitAndAtomic(~ready, &mona_rd_ready);
+		for (unsigned i = 0; i < MONA_MIC_BUFS; i++) {
+			if (!(ready & (1u << i))) {
+				continue;
+			}
+			vm_offset_t at = mona_mem + MONA_MIC_BUF_STRIDE * i;
+			for (vm_offset_t line = at; line < at + MONA_MIC_BUF_STRIDE; line += 64) {
+				__asm__ volatile ("dc ivac, %0" : : "r" (line));
+			}
+			__asm__ volatile ("dsb sy");
+			mona_rd_back++;
+			if (mona_rd_status[i] != 0) {
+				mona_rd_err++;
+			} else {
+				uint32_t got = mona_rd_size[i] / 2u;
+				const int16_t *pcm = (const int16_t *)at;
+				if (got > MONA_MIC_BUF_BYTES / 2u) {
+					got = MONA_MIC_BUF_BYTES / 2u;
+				}
+				if (for_ios && got > 0) {
+					ring_put(pcm, got);
+				}
+				for (uint32_t k = 0; k < got; k++) {
+					int32_t v = pcm[k];
+					uint32_t a = (uint32_t)(v < 0 ? -v : v);
+					sq += (uint64_t)((int64_t)v * v);
+					if (a > peak) {
+						peak = a;
+					}
+				}
+				frames += got;
+			}
+			if (mona_graph_started && (!for_ios || ios_wants)) {
+				mona_rd_submit(i);
+			}
+		}
+		if (frames >= MIC_RATE) {
+			uint64_t ms = sq / frames;
+			uint32_t rms = 0;
+			while ((uint64_t)(rms + 1) * (rms + 1) <= ms) {
+				rms++;
+			}
+			secs++;
+			if (!for_ios || secs <= 3 || secs % 30 == 0) {
+				say("mic: mona sec %u: frames=%u rms=%u peak=%u bufs=%u err=%u\n",
+				    secs, frames, rms, peak, mona_rd_back, mona_rd_err);
+			}
+			frames = peak = 0;
+			sq = 0;
+		}
+	}
+}
+
 static void
 undo(void)
 {
-	dsp_off();
+	if (mic_mona) {
+		mona_mic_dsp_off();
+	} else {
+		dsp_off();
+	}
 	dec1_off();
 	va_mic_off();
 	master_off();
@@ -1862,6 +2326,11 @@ path_up(void)
 	}
 	if (level < 3) {
 		return true;
+	}
+	if (mic_mona) {
+		/* (the codec, the bus and the decimator run before the DSP's DMA is started on them) */
+		return bolero_look() && codec_init() && dec1_on() && (!adc_on || adc1_on()) && datapath_on() &&
+		       mona_mic_dsp_on();
 	}
 	/* the stream and path, the port's format and start, the codec's widgets */
 	return bolero_look() && codec_init() && dsp_path_on() && dsp_port_on() && dec1_on() && (!adc_on || adc1_on()) &&
@@ -1907,9 +2376,15 @@ for_ios(void)
 		say("mic: iOS records (%u): the path up%s\n", recordings, quiet ? " (the lines that say all went well are not said again)" :
 		    "");
 		if (path_up()) {
-			listen(true);
+			if (mic_mona) {
+				mona_mic_listen(true);
+			} else {
+				listen(true);
+			}
+			failed = broken;
+		} else {
+			failed = true;          /* (else it would be tried again and again for as long as iOS wants it) */
 		}
-		failed = broken;
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
 		say("mic: iOS's recording %u %s after %llu.%llu s; last: %s; %llu frames skipped as too late, %llu reads found too little\n",
 		    recordings, failed ? "BROKE OFF" : "ended", ns / NSEC_PER_SEC, ns % NSEC_PER_SEC / (NSEC_PER_SEC / 10), last_write,
@@ -1950,7 +2425,11 @@ mic_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 		} else {
 			if (path_up() && level >= 3) {
-				listen(false);
+				if (mic_mona) {
+					mona_mic_listen(false);
+				} else {
+					listen(false);
+				}
 			}
 			say("mic: %s; last: %s\n", broken ? "STOPPED" : level >= 3 ? "listened" : "done", last_write);
 		}
@@ -1973,6 +2452,7 @@ hakios_mic_dsp_up(void)
 	mic_mona = hakios_adsp_is_mona();
 	if (mic_mona) {
 		hw = &mic_mona_hw;
+		decimator = 0;
 		va_macro.phys = hw->va_macro_phys;
 		tx_swr.phys = hw->swr_phys;
 		lpi.phys = hw->lpi_phys;
@@ -1980,10 +2460,6 @@ hakios_mic_dsp_up(void)
 		lpi_slew.phys = hw->lpi_slew_phys;
 		say("mic: mona: va_macro %#x, va_swr %#x, lpi %#x (slew %#x), reset gpio%u, codec %#llx\n",
 		    va_macro.phys, tx_swr.phys, lpi.phys, lpi_slew.phys, hw->reset_gpio, hw->codec_tx_id);
-		if (level >= 2) {
-			say("mic: mona: WCD937x + AudioReach capture path is not ported beyond mic=1 yet; running mic=1 survey\n");
-			level = 1;
-		}
 	}
 	level = level > 4 ? 4 : level;
 	PE_parse_boot_argn("mic_secs", &mic_secs, sizeof(mic_secs));
