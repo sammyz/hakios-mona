@@ -1,9 +1,8 @@
 # Moto G Stylus 2025 T-Mobile (mona)
 
-Experimental source port in progress. Temporary Moto RAM-boot diagnostics have
-reached DXE driver dispatch; the complete UEFI USB probe still stalls. A working
-Moto ROM has not been achieved. The POCO packaging defaults in `mkxnuimg.py` must not be used for this
-phone. The loader component alone is not an Android boot image or a ROM.
+XNU and the iOS 16.5 user space run on this phone, started with `fastboot boot`. What works is in the
+[main README](../../README.md), the history in [CHANGELOG.md](../../CHANGELOG.md). The POCO packaging defaults in
+`mkxnuimg.py` must not be used for this phone. The loader component alone is not an Android boot image or a ROM.
 
 Verified on an unlocked, rooted XT2517-1 running Android 15 build
 `V2VAS35.29-49-1`:
@@ -20,10 +19,8 @@ Verified on an unlocked, rooted XT2517-1 running Android 15 build
 | Display modes | 1220 x 2712 at 60/90/120 Hz |
 | Current slot / DTB / DTBO indexes | A / 1 / 0 |
 
-`platform_mona` in `xnuloader/loader.c` selects the verified GIC and PSCI values
-explicitly. It takes the display from GOP and initially exposes only the current
-CPU. It does not enable the POCO-specific watchdog or charger calls, or assume
-that any of the POCO's peripheral drivers work on this board.
+`platform_mona` in `xnuloader/loader.c` selects the verified GIC and PSCI values explicitly and takes the display from
+GOP. mona's hardware is driven by the files in `xnu/files/`; what differs from the POCO is chosen there at run time.
 
 Build just the experimental loader component on Linux:
 
@@ -41,14 +38,9 @@ The default `HAKIOS_PLATFORM=auto` behavior remains for existing POCO/QEMU build
 Build a separate auto loader before running QEMU: a mona loader uses physical
 registers different from QEMU's.
 
-Moto UEFI/boot-shim integration and Android v4 packaging now build. Staged reset
-probes have exercised copied-FD execution, CPU/stack/cache setup, MMU setup,
-platform HOB initialization, FV decompression, DXE image loading and driver
-dispatch. Remaining work includes the driver-startup stall, USB channel, XNU
-hardware boot and board-specific driver bring-up. The generic `platform_mona` definition does not itself implement touch,
-GPU, storage, audio, radios, charging, cameras or stylus operation under XNU.
+Not in this repository yet, and needed for an image that starts: the UEFI port for mona, the boot shim, the script that
+packs the Android v4 boot image, and a few small kernel changes. Firmware, live device trees and Apple's files are inputs
+for a build on your own machine, and are not part of the sources.
 
-The outer `hackios-mona` workspace holds the live capture manifests, source
-patches, experimental `mona-uefi-port` package, and build logs. Captured firmware,
-live device trees and Apple files are local build inputs, not part of this source
-directory.
+Boot arguments of the cellular part: `modem=1 modem_no_nav=1 dt_baseband=1 mdm_cc=1 sbx=2 mdm_ims=1 umi_rtpok=1 mic=4`.
+`userland/stage-cc.sh` puts what CommCenter and the calls need into the system image.

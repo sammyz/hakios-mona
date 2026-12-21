@@ -1,6 +1,6 @@
 # HakiOS
 
-[English](README.md) · 中文 · [Українська](README.uk.md)
+[English](README.original.md) · 中文 · [Українська](README.uk.md)
 
 HakiOS 在搭载高通 SoC 的 Android 手机上运行开源的 XNU 内核（xnu-8796.121.2），配上我自己写的引导
 程序和驱动，并在其上启动原版 iOS 16.5 用户空间：launchd、backboardd、SpringBoard 和各个应用。同样
