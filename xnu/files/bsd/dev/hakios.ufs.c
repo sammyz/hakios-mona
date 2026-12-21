@@ -41,6 +41,7 @@
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
 #include <miscfs/devfs/devfs.h>
+#include <pexpert/device_tree.h>
 #include <pexpert/pexpert.h>
 #include <sys/buf.h>
 #include <sys/conf.h>
@@ -1063,6 +1064,173 @@ ufs_entry(const char *name)
 }
 
 /*
+ * mona, started with fastboot boot: no loader page, but the phone's own boot leaves the UFS controller powered,
+ * enabled and idle, with its list in (seen 2026-12-21). So hakios.ufshc.c is given here what the loader gives it
+ * elsewhere, and the partitions are found by name in the units' GPTs. Reads only, as everything in that file; the
+ * phone's own list is put back at the end (hakios_ufs_quiesce). The power domain and the clocks are looked at first (GCC:
+ * LineageOS android_kernel_motorola_sm7435 gcc-parrot.c; gdsc@187004 of the device tree): the registers of a
+ * controller with no clock hang the bus.
+ */
+#define DIRECT_AREA_PA      0xbaa80000ULL       /* in the display's splash_region, after the modem's buffer (hakios.mpss.c) */
+#define DIRECT_UCD_SIZE     1152u
+#define DIRECT_UNITS        6
+
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+
+static LCK_MTX_DECLARE(direct_lock, &ufs_lck_grp);
+static int direct_state;                        /* 0: not tried, 1: usable, -1: not */
+static uint8_t *direct_gpt[DIRECT_UNITS];       /* each unit's partition entries, once read */
+static uint32_t direct_entries[DIRECT_UNITS];
+
+static bool
+direct_is_mona(void)
+{
+	DTEntry entry = NULL;
+	const void *prop = NULL;
+	unsigned int size = 0;
+
+	return SecureDTLookupEntry(NULL, "/arm-io", &entry) == kSuccess && entry != NULL &&
+	       SecureDTGetProperty(entry, "device_type", &prop, &size) == kSuccess && prop != NULL && size >= 5 &&
+	       strncmp((const char *)prop, "mona", 5) == 0;
+}
+
+static bool
+direct_start(void)
+{
+	static const uint16_t clocks[] = { 0x18, 0x20, 0x64, 0xd4 };    /* axi, ahb, unipro, aggre axi */
+	static uint32_t take_back, list_in, switched_in, switched_out, cnr;
+	struct ufshc_loader l = { 0 };
+	volatile uint32_t *gcc, *hc;
+
+	if (!direct_is_mona()) {
+		return false;
+	}
+	gcc = (volatile uint32_t *)ml_io_map(0x187000, 0x1000);
+	if ((gcc[0x04 / 4] >> 31) == 0) {
+		printf("ufs: direct: the controller's power domain is off (%#x): not used\n", gcc[0x04 / 4]);
+		return false;
+	}
+	for (unsigned c = 0; c < sizeof(clocks) / sizeof(clocks[0]); c++) {
+		if (gcc[clocks[c] / 4] >> 31) {
+			printf("ufs: direct: clock +%#x is off: not used\n", clocks[c]);
+			return false;
+		}
+	}
+	l.hc_pa = 0x1d84000ULL;
+	hc = (volatile uint32_t *)ml_io_map((vm_offset_t)l.hc_pa, 0x3000);
+	l.uefi_lo = hc[0x50 / 4];
+	l.uefi_hi = hc[0x54 / 4];
+	l.area_pa = DIRECT_AREA_PA;
+	l.slots = 32;
+	l.ucd_offset = 1024;
+	l.ucd_size = DIRECT_UCD_SIZE;
+	l.area_size = l.ucd_offset + l.slots * l.ucd_size;
+	l.take_back = &take_back;
+	l.list_in = &list_in;
+	l.switched_in = &switched_in;
+	l.switched_out = &switched_out;
+	l.cnr_at_switch = &cnr;
+	l.uefi_gone = true;
+	return ufshc_probe(&l, false);
+}
+
+/* The partition entries of one unit (GPT header in block 1, its sums checked). The list is in. */
+static void
+direct_table(uint8_t lun)
+{
+	uint8_t *header = kalloc_data(4096, Z_WAITOK | Z_ZERO), *table = NULL;
+	uint32_t count, each, sum, bytes = 0;
+	uint64_t at;
+
+	ufshc_set_luns(1u << lun);
+	if (header == NULL || (ufshc_read(lun, 4096, header, 4096) != 0 && ufshc_read(lun, 4096, header, 4096) != 0) ||
+	    memcmp(header, "EFI PART", 8) != 0) {
+		goto out;
+	}
+	sum = *(uint32_t *)(header + 16);
+	*(uint32_t *)(header + 16) = 0;
+	at = *(uint64_t *)(header + 72);
+	count = *(uint32_t *)(header + 80);
+	each = *(uint32_t *)(header + 84);
+	if (*(uint32_t *)(header + 12) != 92 || crc32(0, header, 92) != sum || each != 128 || count == 0 || count > 512 ||
+	    at < 2 || at > 64) {
+		printf("ufs: direct: unit %u: a partition table that is not as expected: not used\n", lun);
+		goto out;
+	}
+	bytes = count * each;
+	table = kalloc_data(bytes, Z_WAITOK | Z_ZERO);
+	if (table != NULL && ufshc_read(lun, at * 4096, table, bytes) == 0 &&
+	    crc32(0, table, bytes) == *(uint32_t *)(header + 88)) {
+		direct_gpt[lun] = table;
+		direct_entries[lun] = count;
+		printf("ufs: direct: unit %u: its partition table is read (%u entries, the sums are right)\n", lun, count);
+		table = NULL;
+	}
+out:
+	if (table != NULL) {
+		kfree_data(table, bytes);
+	}
+	if (header != NULL) {
+		kfree_data(header, 4096);
+	}
+}
+
+static int
+direct_read_partition(const char *name, uint64_t offset, uint8_t *dst, uint64_t len, uint64_t *bytes)
+{
+	int error = ENOENT;
+
+	lck_mtx_lock(&direct_lock);
+	if (direct_state == 0) {
+		direct_state = -1;
+		if (direct_start() && ufshc_switch_in(true) == 0) {
+			for (uint8_t lun = 0; lun < DIRECT_UNITS; lun++) {
+				direct_table(lun);
+			}
+			direct_state = 1;       /* (the list stays in, as elsewhere; hakios_ufs_quiesce puts the other back) */
+		}
+		printf("ufs: direct: the phone's storage %s\n", direct_state == 1 ? "CAN BE READ, without the loader" :
+		    "is not read");
+	}
+	if (direct_state != 1) {
+		lck_mtx_unlock(&direct_lock);
+		return ENXIO;
+	}
+	for (uint8_t lun = 0; lun < DIRECT_UNITS && error == ENOENT; lun++) {
+		for (uint32_t e = 0; e < direct_entries[lun]; e++) {
+			const uint8_t *p = direct_gpt[lun] + 128 * e;
+			uint64_t first = *(const uint64_t *)(p + 32), last = *(const uint64_t *)(p + 40), size;
+			char found[37] = "";
+
+			for (unsigned c = 0; c < 36; c++) {
+				found[c] = p[57 + 2 * c] ? '?' : (char)p[56 + 2 * c];
+			}
+			if (strcmp(found, name) != 0 || first < 2 || last < first || last > 0xffffffffULL) {
+				continue;
+			}
+			size = (last - first + 1) * 4096;
+			if (bytes != NULL) {
+				*bytes = size;
+			}
+			if (len == 0) {
+				error = 0;
+			} else if (offset > size || len > size - offset) {
+				error = EINVAL;
+			} else {
+				ufshc_set_luns(1u << lun);
+				error = ufshc_switch_in(true);  /* (with the proof, every time) */
+				if (error == 0) {
+					error = ufshc_read(lun, first * 4096 + offset, dst, len);
+				}
+			}
+			break;
+		}
+	}
+	lck_mtx_unlock(&direct_lock);
+	return error;
+}
+
+/*
  * For the kernel's own drivers (the modem's file systems, bsd/dev/hakios.mpss.c): bytes
  * [offset, offset + len) of the partition of that name (or of its _a or _b slot), and how big it
  * is. ENXIO without the storage, ENOENT without the partition; nothing is written.
@@ -1073,7 +1241,15 @@ hakios_ufs_read_partition(const char *name, uint64_t offset, uint8_t *dst, uint6
 	uint32_t part;
 
 	if (ufs_page == NULL) {
-		return ENXIO;
+		int error = direct_read_partition(name, offset, dst, len, bytes);
+
+		for (const char *slot = "_a"; error == ENOENT && slot[0] != 0; slot = slot[1] == 'a' ? "_b" : "") {
+			char slotted[48];
+
+			snprintf(slotted, sizeof(slotted), "%s%s", name, slot);
+			error = direct_read_partition(slotted, offset, dst, len, bytes);
+		}
+		return error;
 	}
 	part = ufs_entry(name);
 	for (const char *slot = "_a"; part == BLOCK_MAX_PARTS && slot[0] != 0; slot = slot[1] == 'a' ? "_b" : "") {

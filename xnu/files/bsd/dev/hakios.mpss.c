@@ -85,6 +85,7 @@
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+extern boolean_t pmap_valid_address(uint64_t addr);     /* pmap_paddr_t */
 extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
 extern uint64_t kvtophys(vm_offset_t va);
 extern bool hakios_rpmh_regulator_on(const char *name, uint32_t mv);    /* (hakios.goodix.c) */
@@ -1109,6 +1110,73 @@ static uint32_t mpss_memory = 0x8b800000u, mpss_memory_size = 0x0f600000u;
  */
 extern const uint8_t *hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 
+/*
+ * mona: the same files where the phone itself has them, read from its storage (hakios.ufs.c without the loader,
+ * hakios.ext4.h; nothing is ever written there): the modem partition (Android's /vendor/firmware_mnt) for the
+ * firmware, persist's rfs/msm/mpss for the modem's /readwrite, the fsg partition for its /readonly/vendor/fsg.
+ * What the modem reads there is given to it as it is. modem_phone_off=1: not used.
+ */
+#define EXT4_ALLOC(n)           kalloc_data((n), Z_WAITOK | Z_ZERO)
+#define EXT4_FREE(p, n)         kfree_data(p, n)
+#include "hakios.ext4.h"
+
+static int
+phone_read(void *context, uint64_t offset, uint8_t *dst, uint64_t length)
+{
+	return hakios_ufs_read_partition(context, offset, dst, length, NULL);
+}
+
+static LCK_MTX_DECLARE(phone_lock, &mpss_lock_group);
+static struct {
+	char partition[16];
+	const char *prefix, *directory;         /* root_file()'s name, and where that is in the volume */
+	struct ext4_volume volume;
+	int state;                              /* 0: not tried, 1: open, -1: not */
+} phone_volumes[] = {
+	{ .partition = "persist", .prefix = "rfs/readwrite/", .directory = "rfs/msm/mpss/" },
+	{ .partition = "fsg", .prefix = "rfs/fsg/", .directory = "" },
+	{ .partition = "modem", .prefix = "image/", .directory = "image/" },
+	{ .partition = "modem", .prefix = "modem.", .directory = "image/modem." },
+};
+
+static uint8_t *
+phone_file(const char *name, uint64_t *size)
+{
+	if (!mpss_mona || option("modem_phone_off")) {
+		return NULL;
+	}
+	for (unsigned i = 0; i < sizeof(phone_volumes) / sizeof(phone_volumes[0]); i++) {
+		size_t n = strlen(phone_volumes[i].prefix);
+		char path[256];
+
+		if (strncmp(name, phone_volumes[i].prefix, n) != 0) {
+			continue;
+		}
+		lck_mtx_lock(&phone_lock);
+		if (phone_volumes[i].state == 0) {
+			uint8_t first[96] = { 0 };
+
+			phone_volumes[i].volume.read = phone_read;
+			phone_volumes[i].volume.context = phone_volumes[i].partition;
+			phone_volumes[i].state = ext4_open(&phone_volumes[i].volume) ? 1 : -1;
+			if (phone_volumes[i].state != 1) {
+				(void)phone_read(phone_volumes[i].partition, 0, first, sizeof(first));
+			}
+			printf("mpss: the phone's partition %s: %s%s; it begins %02x %02x %02x, FAT's words %.8s %.8s\n",
+			    phone_volumes[i].partition, phone_volumes[i].state == 1 ? "OPEN (ext4, read only)" : "not used: ",
+			    phone_volumes[i].state == 1 ? "" : phone_volumes[i].volume.why, first[0], first[1], first[2],
+			    first[54] == 'F' ? (const char *)first + 54 : "-", first[82] == 'F' ? (const char *)first + 82 : "-");
+		}
+		lck_mtx_unlock(&phone_lock);
+		if (phone_volumes[i].state != 1 ||
+		    snprintf(path, sizeof(path), "%s%s", phone_volumes[i].directory, name + n) >= (int)sizeof(path)) {
+			return NULL;
+		}
+		return ext4_file(&phone_volumes[i].volume, path, size, 0x0f600000u);
+	}
+	return NULL;
+}
+
 static const uint8_t *
 root_file(const char *name, uint64_t *size)
 {
@@ -1119,6 +1187,9 @@ root_file(const char *name, uint64_t *size)
 	uint8_t *data;
 	int left = 0, error;
 
+	if ((data = phone_file(name, size)) != NULL) {
+		return data;
+	}
 	/*
 	 * mona: the root is the iOS system image on the SD card, which has no /fw; the firmware travels in the
 	 * boot image's small disk (fw/, as the GPU's and the audio DSP's do). A copy of ours, as below, so that
@@ -3795,10 +3866,12 @@ rmtfs_load(void)
 		uint64_t size = 0;
 		int error = hakios_ufs_read_partition(rmtfs_files[f].partition, 0, NULL, 0, &size);
 
+		if (mpss_mona && error == 0 && size > (32u << 20)) {
+			size = 32u << 20;       /* (fsg is 128 MB there; the modem's golden copy is in its first part) */
+		}
 		if (error == ENXIO) {
 			/*
-			 * No storage (mona: a fastboot boot leaves UEFI's UFS driver unstarted, so the loader has no
-			 * ufs=2): a copy of the partition, dumped once from Android, put into /private/var/fw/efs/ with
+			 * No storage (the loader has no ufs=2, and the controller was not left running): a copy of the partition, dumped once from Android, put into /private/var/fw/efs/ with
 			 * the firmware (scratch/rsh-put.py). The modem's writes go to that copy in memory only.
 			 */
 			char name[64];
@@ -3842,6 +3915,22 @@ rmtfs_load(void)
 		}
 		printf("mpss: %u: the partition %s (%s): %llu bytes read into memory of ours\n", step, rmtfs_files[f].partition,
 		    rmtfs_files[f].path, size);
+		if (mpss_mona) {
+			/* (a check, while copies are still uploaded: how much differs, never what) */
+			char name[64];
+			uint64_t copy_size = 0, differ = 0;
+			const uint8_t *copy;
+
+			snprintf(name, sizeof(name), "efs/%s", rmtfs_files[f].partition);
+			copy = root_file(name, &copy_size);
+			if (copy != NULL) {
+				for (uint64_t i = 0; i < size && i < copy_size; i++) {
+					differ += copy[i] != rmtfs_files[f].data[i];
+				}
+				printf("mpss: %u: %s against the uploaded copy (%llu bytes): %llu bytes differ\n", step,
+				    rmtfs_files[f].partition, copy_size, differ);
+			}
+		}
 		loaded++;
 	}
 	return loaded;
@@ -6703,22 +6792,202 @@ sim_supply(void)
  * mona: what the unit is, told to the modem as Motorola's kernel tells it (motorola-kernel-modules, drivers/mmi_info/
  * mmi_unit_info.c: mmi_unit_smem_setup()): 1024 bytes in item 134 of the shared memory's global partition, a struct
  * mmi_unit_info of version 3 with the revision, the serial numbers, the carrier the phone was made for and the device's name.
- * They are this phone's own, as its Android has them, and so not in the source: fw/unit-info.bin (scratch/unit-info.py).
+ * They are this phone's own and in no file: the phone's boot gives them at every start, in /chosen of the device tree it
+ * hands to what it boots (mmi_info_main.c reads them there too). The first code of the boot image (BootShim, patched by
+ * scratch/repack.py --keep-fdt) leaves that tree's address, and the address inverted, in the page of Motorola's
+ * mmi_annotate_mem_region (0xadfff000, reserved, nobody's here). Only counts are logged, never a value.
  */
 #define ITEM_UNIT_INFO          134
 #define UNIT_INFO_SIZE          1024
+#define FDT_NOTE_PA             0xadfff000ull
+
+static uint32_t
+be32_at(const volatile uint8_t *p)
+{
+	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+/* A property of /chosen, in a copy of the tree whose size and offsets have been checked. */
+static const char *
+chosen_property(const uint8_t *fdt, uint32_t total, const char *name, uint32_t *length)
+{
+	uint32_t at = be32_at(fdt + 8), strings = be32_at(fdt + 12), depth = 0;
+	bool in = false;
+
+	while (at + 4 <= total) {
+		uint32_t token = be32_at(fdt + at);
+
+		at += 4;
+		if (token == 1) {               /* a node begins: its name */
+			uint32_t n = (uint32_t)strnlen((const char *)fdt + at, total - at);
+
+			depth++;
+			if (n >= total - at) {
+				return NULL;
+			}
+			in = depth == 2 && strcmp((const char *)fdt + at, "chosen") == 0;
+			at = (at + n + 4) & ~3u;
+		} else if (token == 2) {        /* a node ends */
+			if (in || depth == 0) {
+				return NULL;
+			}
+			depth--;
+		} else if (token == 3) {        /* a property: length, name, value */
+			uint32_t size, key;
+
+			if (at + 8 > total) {
+				return NULL;
+			}
+			size = be32_at(fdt + at);
+			key = be32_at(fdt + at + 4);
+			at += 8;
+			if (size > total - at || key >= total - strings) {
+				return NULL;
+			}
+			if (in && depth == 2 && strncmp((const char *)fdt + strings + key, name, total - strings - key) == 0) {
+				*length = size;
+				return (const char *)fdt + at;
+			}
+			at = (at + size + 3) & ~3u;
+		} else if (token != 4) {
+			return NULL;
+		}
+	}
+	return NULL;
+}
+
+/* "androidboot.NAME=VALUE" of the boot configuration, a line each, into a field of the record (zero-ended) */
+static bool
+config_value(const char *config, uint32_t length, const char *key, uint8_t *to, uint32_t room)
+{
+	uint32_t k = (uint32_t)strlen(key);
+
+	for (uint32_t at = 0; at < length;) {
+		uint32_t end = at, from;
+
+		while (end < length && config[end] != '\n' && config[end] != 0) {
+			end++;
+		}
+		if (end - at > k && strncmp(config + at, key, k) == 0) {
+			for (from = at + k; from < end && (config[from] == ' ' || config[from] == '=' || config[from] == '"'); from++) {
+			}
+			while (end > from && (config[end - 1] == '"' || config[end - 1] == ' ' || config[end - 1] == '\r')) {
+				end--;
+			}
+			if (from == at + k || end - from >= room) {
+				return false;
+			}
+			memcpy(to, config + from, end - from);
+			return true;
+		}
+		at = end + 1;
+	}
+	return false;
+}
+
+/* The record from the phone's own device tree, or NULL (said why). */
+static uint8_t *
+unit_info_from_phone(void)
+{
+	volatile const uint64_t *note;
+	volatile const uint8_t *window;
+	uint64_t pa;
+	uint32_t total, length = 0, found = 0;
+	uint8_t *fdt, *record = NULL;
+	const char *v;
+	static const struct {
+		const char *name;
+		uint32_t at;
+	} words[] = { { "linux,hwrev", 4 }, { "linux,seriallow", 8 }, { "linux,serialhigh", 12 }, { "mmi,powerup_reason", 316 } };
+	static const struct {
+		const char *key;
+		uint32_t at, room;
+	} texts[] = { { "androidboot.serialno", 49, 65 }, { "androidboot.carrier", 114, 65 }, { "androidboot.device", 276, 33 },
+		      { "androidboot.radio", 320, 33 } };
+
+	if (pmap_valid_address(FDT_NOTE_PA)) {
+		return NULL;
+	}
+	note = (volatile const uint64_t *)ml_io_map_unmappable((vm_offset_t)FDT_NOTE_PA & ~(vm_offset_t)PAGE_MASK, PAGE_SIZE,
+	    VM_WIMG_IO) + (FDT_NOTE_PA & PAGE_MASK) / 8;
+	pa = note[0];
+	if (pa == 0 || note[1] != ~pa || (pa & 7) != 0 || pa < 0x80000000ull || pa >= 0x100000000ull || pmap_valid_address(pa)) {
+		tell("mpss: unit info: the boot image left no address of the phone's device tree\n");
+		return NULL;
+	}
+	window = (volatile const uint8_t *)ml_io_map_unmappable((vm_offset_t)pa & ~(vm_offset_t)PAGE_MASK, 2 * PAGE_SIZE,
+	    VM_WIMG_WCOMB) + (pa & PAGE_MASK);
+	total = be32_at(window + 4);
+	if (be32_at(window) != 0xd00dfeed || total < 1024 || total > (4u << 20) || be32_at(window + 8) >= total ||
+	    be32_at(window + 12) >= total) {
+		tell("mpss: unit info: the phone's device tree is no longer at %#llx (%#x)\n", pa, be32_at(window));
+		return NULL;
+	}
+	window = (volatile const uint8_t *)ml_io_map_unmappable((vm_offset_t)pa & ~(vm_offset_t)PAGE_MASK,
+	    round_page((pa & PAGE_MASK) + total), VM_WIMG_WCOMB) + (pa & PAGE_MASK);
+	fdt = kalloc_data(total, Z_WAITOK | Z_ZERO);
+	record = kalloc_data(UNIT_INFO_SIZE, Z_WAITOK | Z_ZERO);
+	if (fdt == NULL || record == NULL) {
+		goto no;
+	}
+	for (uint32_t i = 0; i < total; i++) {
+		fdt[i] = window[i];
+	}
+	record[0] = 3;
+	for (unsigned w = 0; w < sizeof(words) / sizeof(words[0]); w++) {
+		if ((v = chosen_property(fdt, total, words[w].name, &length)) != NULL && length == 4) {
+			for (unsigned i = 0; i < 4; i++) {
+				record[words[w].at + i] = (uint8_t)v[3 - i];
+			}
+			found++;
+		}
+	}
+	if ((v = chosen_property(fdt, total, "mmi,bootconfig", &length)) != NULL) {
+		for (unsigned x = 0; x < sizeof(texts) / sizeof(texts[0]); x++) {
+			found += config_value(v, length, texts[x].key, record + texts[x].at, texts[x].room);
+		}
+	}
+	tell("mpss: unit info: from the phone's own device tree (%u bytes): %u of 8 values\n", total, found);
+	bzero(fdt, total);
+	kfree_data(fdt, total);
+	if (found == 8) {
+		return record;
+	}
+	fdt = NULL;
+no:
+	if (fdt != NULL) {
+		kfree_data(fdt, total);
+	}
+	if (record != NULL) {
+		kfree_data(record, UNIT_INFO_SIZE);
+	}
+	return NULL;
+}
 
 static void
 unit_info(void)
 {
 	uint32_t cacheline = 0, partition_size = 0, size = 0, at, partition;
 	uint64_t bytes = 0;
-	const uint8_t *record;
+	const uint8_t *record, *own;
 
 	if (!mpss_mona || option("modem_unit_info_off")) {
 		return;
 	}
-	if ((record = root_file("unit-info.bin", &bytes)) == NULL || bytes != UNIT_INFO_SIZE) {
+	record = root_file("unit-info.bin", &bytes);
+	if ((own = unit_info_from_phone()) != NULL) {
+		if (record != NULL && bytes == UNIT_INFO_SIZE) {
+			uint32_t differ = 0;
+
+			for (uint32_t i = 0; i < UNIT_INFO_SIZE; i++) {
+				differ += own[i] != record[i] && (i < 316 || i >= 320);         /* (not why it was started) */
+			}
+			tell("mpss: unit info: against the uploaded record: %u bytes differ\n", differ);
+		}
+		record = own;
+		bytes = UNIT_INFO_SIZE;
+	}
+	if (record == NULL || bytes != UNIT_INFO_SIZE) {
 		tell("mpss: unit info: no fw/unit-info.bin of %u bytes: the modem is not told what the unit is\n", UNIT_INFO_SIZE);
 		return;
 	}
@@ -6766,8 +7035,19 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 	 */
 	{
 		uint32_t wait_s = 0;
+		uint64_t have = 0, unused = 0;
+		uint8_t *mdt = phone_file("modem.mdt", &have);
+		bool all = mdt != NULL;
 
-		if (PE_parse_boot_argn("modem_fw_wait", &wait_s, sizeof(wait_s)) && wait_s != 0) {
+		/* mona: nothing to wait for when the phone's own partitions have it all (the two others opened here) */
+		(void)phone_file("rfs/readwrite/-", &unused);
+		(void)phone_file("rfs/fsg/-", &unused);
+		if (mdt != NULL) {
+			kfree_data(mdt, have);
+		}
+		if (all && phone_volumes[0].state == 1 && phone_volumes[1].state == 1) {
+			tell("mpss: THE FIRMWARE AND THE MODEM'S FILES ARE READ FROM THE PHONE'S OWN STORAGE: no waiting\n");
+		} else if (PE_parse_boot_argn("modem_fw_wait", &wait_s, sizeof(wait_s)) && wait_s != 0) {
 			vfs_context_t context = vfs_context_kernel();
 			vnode_t ready = NULLVP;
 			uint32_t waited_s = 0;
