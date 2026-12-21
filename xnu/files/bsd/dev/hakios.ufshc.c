@@ -43,6 +43,9 @@
  * one in the controller and running, that the slot is free, and that the loader is not taking
  * the controller back (it says so in its page, then waits before it does).
  *
+ * On mona, with no loader and the device left asleep, one command more is let through: the one that wakes it
+ * (hc_wake_upiu, below).
+ *
  * The list and the command descriptors are mapped here without caching (nothing of them is ever
  * in a cache line of this kernel's to be written back over what the controller writes); the data
  * buffers are this kernel's memory, cleaned and invalidated around every read.
@@ -310,10 +313,26 @@ hc_refusal(const uint8_t *upiu, uint32_t dw0, uint32_t lun_mask, bool any_comman
 	}
 }
 
+/*
+ * The one command that is not a read, only on mona and only from hc_prove: START STOP UNIT to the device's own
+ * well-known unit (0xd0), power condition ACTIVE -- the storage woken up. Its phone's boot leaves the device asleep
+ * (sense key 2, NOT READY); Linux sends the same at every resume (ufshcd_set_dev_pwr_mode). It moves no data and
+ * changes nothing stored. Every byte has to be as here, or it is a command like any other: refused.
+ */
+static const uint8_t hc_wake_upiu[32] = {
+	[0] = UPIU_COMMAND, [2] = 0xd0, [3] = SLOT_PROOF, [16] = 0x1b, [20] = 0x10,
+};
+static bool hc_wake_wanted;                     /* set for the length of that one command */
+
 static bool
 ufshc_permitted(const uint8_t *upiu, uint32_t dw0)
 {
 	const char *why = hc_refusal(upiu, dw0, hc_lun_mask, false);
+
+	if (hc_wake_wanted && hc_loader.uefi_gone && dw0 == (UTRD_CT_UFS | UTRD_DD_NONE) &&
+	    memcmp(upiu, hc_wake_upiu, sizeof(hc_wake_upiu)) == 0) {
+		return true;
+	}
 
 	if (why == NULL) {
 		return true;
@@ -835,6 +854,16 @@ hc_uefi_slot0(uint8_t *upiu, uint32_t *dw0)
 	volatile const uint8_t *u;
 
 	*dw0 = hc_uefi_list[0];
+	/*
+	 * mona (hakios.ufs.c, direct_start): UEFI is gone and the memory of its list holds other things. Were the
+	 * controller still to look there, it must find nothing it can run: the address of the command has to be one no
+	 * memory of the phone has (below 2 GB, where only devices are, or past 2^40), or this list does not go in. What is
+	 * there differs from boot to boot (other programs' code), so nothing more is asked of it.
+	 */
+	if (hc_loader.uefi_gone && (ucd < 0x80000000ull || (ucd >> 40) != 0)) {
+		bzero(upiu, 32);
+		return NULL;
+	}
 	if (ucd < hc_uefi_map_pa || ucd + 32 > hc_uefi_map_pa + hc_uefi_map_size) {
 		return "UEFI's command descriptor is not where it was";
 	}
@@ -854,13 +883,43 @@ hc_prove(void)
 	uint32_t ocs;
 	int e;
 
-	hc_make_tur(&c, (uint8_t)__builtin_ctz(hc_lun_mask), SLOT_PROOF);
-	e = hc_place(s, &c, 0);
-	if (e == 0) {
-		e = hc_ring(s);
-	}
-	if (e == 0) {
-		e = hc_complete(s, "the proof's TEST UNIT READY", true);
+	for (unsigned tries = 0;; tries++) {
+		volatile const uint8_t *r = (volatile const uint8_t *)s->ucd + UCD_RESPONSE;
+		uint8_t key;
+
+		hc_make_tur(&c, (uint8_t)__builtin_ctz(hc_lun_mask), SLOT_PROOF);
+		e = hc_place(s, &c, 0);
+		if (e == 0) {
+			e = hc_ring(s);
+		}
+		if (e == 0) {
+			e = hc_complete(s, "the proof's TEST UNIT READY", true);
+		}
+		/* mona: answered from this list (OCS 0), but NOT READY (2: asleep) or with something to tell (6) */
+		key = r[34 + 2] & 0x0f;
+		if (e != EIO || !hc_loader.uefi_gone || tries >= 4 || (s->utrd[2] & 0xff) != OCS_SUCCESS || r[7] != 0x02 ||
+		    (key != 2 && key != 6)) {
+			break;
+		}
+		if (key == 2) {
+			hc_say("ufs: native: the device is asleep: about to wake it (START STOP UNIT, ACTIVE)\n");
+			bzero(&c, sizeof(c));
+			memcpy(c.upiu, hc_wake_upiu, sizeof(hc_wake_upiu));
+			c.dw0 = UTRD_CT_UFS | UTRD_DD_NONE;
+			hc_wake_wanted = true;
+			e = hc_place(s, &c, 0);
+			hc_wake_wanted = false;
+			if (e == 0) {
+				e = hc_ring(s);
+			}
+			if (e == 0) {
+				e = hc_complete(s, "the device woken up", true);
+			}
+			hc_say("ufs: native: the device's answer to being woken: %d\n", e);
+			if (e == ETIMEDOUT) {
+				break;
+			}
+		}
 	}
 	ocs = s->utrd[2] & 0xff;
 	hc_proofs++;

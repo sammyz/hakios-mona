@@ -17,6 +17,7 @@ struct ufshc_loader {
 	volatile uint32_t *list_in;             /* this kernel's: its list is in */
 	uint32_t *switched_in, *switched_out;
 	volatile uint32_t *cnr_at_switch;       /* this kernel's: UTRLCNR when its list went in */
+	bool uefi_gone;                         /* no loader, UEFI's memory used again: its slot 0 need not hold a read (hc_uefi_slot0) */
 };
 
 bool ufshc_probe(const struct ufshc_loader *loader, bool only);

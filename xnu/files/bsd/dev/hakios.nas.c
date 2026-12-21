@@ -22,6 +22,16 @@ bars_for(int16_t dbm)
 	return 4;
 }
 
+/*
+ * A level that was measured. On LTE alone the 5G value is there too, as "none" (-32768): taken as it came it hid the
+ * LTE one, and the signal was "none read" with the modem registered (mona, 2026-12-21).
+ */
+static bool
+level_read(int level)
+{
+	return level >= -150 && level <= -30;
+}
+
 int
 hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t length)
 {
@@ -41,6 +51,19 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 	payload_size = le16(data + 5);
 	if ((size_t)payload_size != length - 7) return -1;
 	next = *state;
+	if (message == 0x4f) {
+		static unsigned shown;
+
+		if (shown < 3 && length > 14) {
+			char hex[3 * 64 + 1] = "";
+
+			shown++;
+			for (unsigned i = 0; i < 64 && i < length; i++) {
+				snprintf(hex + 3 * i, 4, "%02x ", data[i]);
+			}
+			printf("nas: signal answer, %u bytes: %s\n", (unsigned)length, hex);
+		}
+	}
 	for (at = 7; at < length;) {
 		uint8_t type;
 		uint16_t size;
@@ -83,9 +106,11 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 				next.operator_name[i] = value[5 + i] >= 0x20 && value[5 + i] <= 0x7e ? (char)value[5 + i] : '?';
 			}
 			next.operator_name[i] = 0;
-		} else if ((message == 0x4f || message == 0x51) && type == 0x17 && size >= 4) {
+		} else if ((message == 0x4f || message == 0x51) && type == 0x17 && size >= 4 &&
+		    level_read((int16_t)le16(value))) {
 			level = (int16_t)le16(value); radio = 12; signal = true;
-		} else if ((message == 0x4f || message == 0x51) && type == 0x14 && size >= 6 && radio != 12) {
+		} else if ((message == 0x4f || message == 0x51) && type == 0x14 && size >= 6 && radio != 12 &&
+		    level_read((int16_t)le16(value + 2))) {
 			level = (int16_t)le16(value + 2); radio = 8; signal = true;
 		} else if ((message == 0x4f || message == 0x51) && type == 0x13 && size >= 3 && !signal) {
 			level = (int8_t)value[0]; radio = 5; signal = true;
@@ -94,7 +119,7 @@ hakios_nas_apply(struct hakios_nas_state *state, const void *frame, size_t lengt
 		}
 	}
 	if (data[0] == 2 && (!result_seen || !success)) return 0;
-	if (signal && level >= -150 && level <= -30) {
+	if (signal && level_read(level)) {
 		next.has_signal = true;
 		next.dbm = level;
 		next.radio_interface = radio;
