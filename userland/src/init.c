@@ -1489,6 +1489,12 @@ main(int argc, char **argv, char **envp)
 			check(bind_dir(in_image("/carrier"), "/System/Library/Carrier Bundles"),
 			    "carrier bundles on /System/Library/Carrier Bundles");
 		}
+		if (stat(in_image("/ringtones"), &st) == 0) {
+			if (stat("/Library/Ringtones", &st) != 0) {
+				(void)synthetic_dir("/Library/Ringtones");
+			}
+			check(bind_dir(in_image("/ringtones"), "/Library/Ringtones"), "ringtones on /Library/Ringtones");
+		}
 	}
 
 	show_system();

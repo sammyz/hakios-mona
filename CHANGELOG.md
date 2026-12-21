@@ -5,7 +5,7 @@ The commit messages have the causes, the measurements and the credits. There are
 
 ## Unreleased
 
-- Incoming calls do not ring or vibrate yet; being worked on.
+- Vibration: a driver for this phone's motor is being tested.
 
 ## 2026-12-21: cellular
 
@@ -16,9 +16,11 @@ The commit messages have the causes, the measurements and the credits. There are
 - Texts and calls, through Apple's own CommCenter and a bridge to mona's modem.
 - Call sound on the earpiece, and the built-in microphone (WCD937x codec).
 - The Speaker button on the call screen.
+- Ringtones (27 of them; the image has no room for all).
 
 ### Fixed
 - The other side of a call heard only noise: the voice encoder's mode was never set.
+- Incoming calls did not ring: iOS's ringtone files, "Opening" among them, were not on the phone.
 - The modem crashed after 15 to 30 MB of data.
 - No signal bars on LTE alone.
 - CommCenter and callservicesd did not start when their job files could be written by the group.
