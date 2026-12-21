@@ -40,6 +40,8 @@ unsigned hakios_ipa_poll(void (*receive)(uint8_t mux, const uint8_t *packet, siz
 void hakios_ipa_status(char *to, size_t size);
 /* The hardware's own state, as text (mona). */
 void    hakios_ipa_chip(char *to, size_t size);
+/* The same to the log (hakios.cell.c). */
+void    hakios_cell_chip_log(void);
 
 /* ---- hakios.cell.c: the interface ---- */
 

@@ -297,6 +297,13 @@ ring_most(const struct channel *ch)
 	return ch->slots - 1;
 }
 
+/* The event ring has twice the TREs' slots, as Motorola's (ipa_dp.c: ring_size = 2 * desc_fifo_sz); at most 512 slots a page. */
+static inline uint32_t
+event_slots(const struct channel *ch)
+{
+	return 2 * ch->slots;
+}
+
 static bool
 channel_memory(struct channel *ch)
 {
@@ -391,7 +398,7 @@ channel_setup(struct channel *ch)
 		return false;
 	}
 	gsi_wr(EV_CNTXT(e, 0), GSI_CHANNEL_TYPE_GPI | (ipa_mona ? 1u << 7 : 1u << 16) /* EV_INTYPE: interrupt */ | ELEMENT_SIZE << 24);
-	gsi_wr(EV_CNTXT(e, 1), ch->slots * ELEMENT_SIZE);
+	gsi_wr(EV_CNTXT(e, 1), event_slots(ch) * ELEMENT_SIZE);
 	gsi_wr(EV_CNTXT(e, 2), (uint32_t)ch->event_ring.phys);
 	gsi_wr(EV_CNTXT(e, 3), (uint32_t)(ch->event_ring.phys >> 32));
 	gsi_wr(EV_CNTXT(e, 8), 32 /* moderation: 1 ms at 32 kHz */ | 1u << 16 /* MODC */);
@@ -399,7 +406,7 @@ channel_setup(struct channel *ch)
 		gsi_wr(EV_CNTXT(e, n), 0);              /* no MSI, no read pointer updates */
 	}
 	/* "the last processed event": the ring's last entry, as nothing has been processed */
-	gsi_wr(EV_DOORBELL(e), (uint32_t)(ch->event_ring.phys + (ch->slots - 1) * ELEMENT_SIZE));
+	gsi_wr(EV_DOORBELL(e), (uint32_t)(ch->event_ring.phys + (event_slots(ch) - 1) * ELEMENT_SIZE));
 
 	if (!gsi_command(ch, false, GSI_CH_ALLOCATE, CH_STATE_ALLOCATED)) {
 		return false;
@@ -537,15 +544,15 @@ channel_events(struct channel *ch, void (*each)(struct channel *, const struct e
 	uint32_t wp = gsi_rd(EV_CNTXT(ch->ring_id, 4)), base = (uint32_t)ch->event_ring.phys, index;
 	unsigned n = 0;
 
-	if (wp < base || wp >= base + ch->slots * ELEMENT_SIZE) {
+	if (wp < base || wp >= base + event_slots(ch) * ELEMENT_SIZE) {
 		if (ch->errors++ == 0) {
 			printf("ipa: %s: the event ring's write pointer %#x is outside the ring at %#x\n", ch->name, wp, base);
 		}
 		return 0;
 	}
 	index = (wp - base) / ELEMENT_SIZE;
-	while (ch->events % ch->slots != index) {
-		struct event *e = (struct event *)(ch->event_ring.virt + (ch->events % ch->slots) * ELEMENT_SIZE);
+	while (ch->events % event_slots(ch) != index) {
+		struct event *e = (struct event *)(ch->event_ring.virt + (ch->events % event_slots(ch)) * ELEMENT_SIZE);
 
 		dma_sync((vm_offset_t)e, sizeof(*e));
 		each(ch, e, context);
@@ -553,7 +560,15 @@ channel_events(struct channel *ch, void (*each)(struct channel *, const struct e
 		n++;
 	}
 	if (n != 0) {
-		gsi_wr(EV_DOORBELL(ch->ring_id), (uint32_t)(ch->event_ring.phys + ((ch->events - 1) % ch->slots) * ELEMENT_SIZE));
+		gsi_wr(EV_DOORBELL(ch->ring_id), (uint32_t)(ch->event_ring.phys + ((ch->events - 1) % event_slots(ch)) * ELEMENT_SIZE));
+		if (!ch->to_ipa) {
+			/*
+			 * The buffers posted again, and only now: each will need an event of its own. Handed over before the
+			 * events read were given back, a burst ran the event ring out ("event ring empty", type 3 code 5) and the
+			 * modem gave up (ipa_hal.c:8418).
+			 */
+			channel_doorbell(ch);
+		}
 	}
 	return n;
 }
@@ -770,8 +785,7 @@ receive_event(struct channel *ch, const struct event *e, void *context)
 		ch->packets++;
 	}
 	/* the ring's empty slot is posted, and this one becomes the empty one (the hardware finishes in order) */
-	receive_post(ch, ch->next % ch->slots);
-	channel_doorbell(ch);
+	receive_post(ch, ch->next % ch->slots);         /* (the doorbell: channel_events()) */
 }
 
 static void
@@ -997,6 +1011,12 @@ hakios_ipa_data_setup(void)
 	printf("ipa: setting up this processor's data path: GSI status %#x, local memory at %#x; rings and buffers in DDR from %#llx "
 	    "(the tables at %#llx)\n", status, mem_offset, modem_rx.pages[0].phys, table.phys);
 	gsi_interrupts_off();
+	if (ipa_mona) {
+		/* as Motorola's gsi_register_device(): what is in the error log at the start is not an error, and hides the first */
+		gsi_wr(ERROR_LOG, 0);
+		gsi_wr(ERROR_LOG_CLR, ~0u);
+		gsi_wr(CNTXT_GLOB_IRQ_CLR, ~0u);
+	}
 	for (unsigned n = 0; n < 4; n++) {
 		struct channel *ch = channels[n];
 

@@ -3724,6 +3724,9 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 				printf("mpss: link: THE MODEM SAYS IT HAS GIVEN UP (\"slave-kernel\" = %#x)\n", dsp_state(&words));
 				show_crash_reason();
 				cellular_gone();
+				hakios_cell_session(false, 0, 0, 0, 0, 0, 0);   /* (iOS would keep using en1) */
+				ipa_space_faults("when the modem gave up");
+				hakios_cell_chip_log();
 			}
 		}
 		for (;;) {
