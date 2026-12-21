@@ -50,6 +50,7 @@ __pycache__/
 
 /userland/*
 !/userland/build.sh
+!/userland/stage-cc.sh
 !/userland/*.py
 !/userland/rc.*
 !/userland/com.hakios.*.plist
