@@ -32,3 +32,8 @@ Fetched at build time, never committed:
 - Mesa (for GL=1 images), Procursus and Sileo packages (tools/mk-jb.sh): their own licenses.
 - hk_telephony (HakiOS for the Redmi K40, xiongnemo/hakios-alioth), userland/src/hk_telephony.m and
   userland/com.hakios.telephony.plist, changed for mona: MIT, Copyright (c) 2025-2026 the HakiOS authors.
+- the CommCenter bridge (xnu/files/iokit/Kernel/hakios.baseband.cpp, xnu/files/bsd/dev/umi_*, coachz_bb_*,
+  alioth_voice_codec.inc): from the HakiOS ports for the Mi 10 (umi), coachz and the Redmi K40 (alioth), and
+  UniXNU/QcomBaseband, changed for mona; the notices are in the files.
+- the EVS voice codec (3GPP TS 26.443), only for calls: not in this tree and not covered by its license; whoever
+  builds userland/stage-cc.sh gets it from 3GPP.

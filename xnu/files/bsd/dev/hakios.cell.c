@@ -27,6 +27,9 @@
 #include <sys/systm.h>
 #include <sys/hakios.net.h>
 #include <sys/hakios.ipa.h>
+#include "umi_baseband.h"
+
+extern bool hakios_mpss_cc(void);
 
 #define CELL_UNIT               1
 #define CELL_MUX                1               /* the QMAP mux id the session is bound to (WDS Bind Mux Data Port) */
@@ -259,13 +262,21 @@ cell_transmit(mbuf_t packet, size_t length)
 	return ok;
 }
 
-/* A packet from the modem: an Ethernet frame from the router made around it. */
+/* A packet from the modem: an Ethernet frame from the router made around it, or to CommCenter's pdp_ip*. */
 static void
 cell_receive(uint8_t mux, const uint8_t *packet, size_t length)
 {
 	uint8_t frame[HAKIOS_NET_FRAME_MAX];
 	uint32_t version = length > 0 ? packet[0] >> 4 : 0;
 
+	if (hakios_mpss_cc()) {
+		if (umi_bb_data_input(mux, packet, (uint32_t)length)) {
+			cell_count.from_modem++;
+		} else {
+			cell_count.dropped_in++;
+		}
+		return;
+	}
 	if (length < 20 || length + 14 > sizeof(frame) || (version != 4 && version != 6)) {
 		cell_count.dropped_in++;
 		return;
@@ -287,6 +298,20 @@ cell_poll(void)
 	static unsigned ticks;
 	unsigned got = hakios_ipa_poll(cell_receive);
 
+	if (hakios_mpss_cc()) {
+		static uint8_t tx_buf[2048];
+		uint8_t mux = 0;
+		uint32_t n;
+
+		for (unsigned i = 0; i < 16 && (n = umi_bb_data_take(&mux, tx_buf, sizeof(tx_buf))) != 0; i++) {
+			if (hakios_ipa_transmit(mux, tx_buf, n)) {
+				cell_count.to_modem++;
+			} else {
+				cell_count.dropped_out++;
+			}
+			got++;
+		}
+	}
 	if (++ticks % 30000 == 0 && (cell_count.to_modem != 0 || cell_count.from_modem != 0 || cell_count.dropped_out != 0)) {
 		char line[256];
 
@@ -391,7 +416,7 @@ hakios_cell_session(bool up, uint32_t address, uint32_t mask, uint32_t gateway, 
 	    router >> 24, (router >> 16) & 0xff, (router >> 8) & 0xff, router & 0xff,
 	    dns1 >> 24, (dns1 >> 16) & 0xff, (dns1 >> 8) & 0xff, dns1 & 0xff, dns2 >> 24, (dns2 >> 16) & 0xff, (dns2 >> 8) & 0xff, dns2 & 0xff,
 	    mtu, cell_attached ? "" : " (no en1: the IPA's data path is not up)");
-	if (cell_attached) {
+	if (cell_attached && !hakios_mpss_cc()) {
 		hakios_net_link_state_unit(CELL_UNIT, session.up);
 	}
 }
@@ -407,7 +432,7 @@ hakios_cell_attach(void)
 	PE_parse_boot_argn("modem_ipa_data_trace", &t, sizeof(t));
 	cell_trace = t != 0;
 	cell_attached = hakios_net_attach(&cell_link);
-	if (cell_attached && session.up) {
+	if (cell_attached && session.up && !hakios_mpss_cc()) {
 		hakios_net_link_state_unit(CELL_UNIT, true);
 	}
 }

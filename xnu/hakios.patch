@@ -1727,7 +1727,7 @@ diff --git a/iokit/conf/files b/iokit/conf/files
 index 5fb0a52062e0..c07be8d9e0b0 100644
 --- a/iokit/conf/files
 +++ b/iokit/conf/files
-@@ -79,6 +79,15 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
+@@ -79,6 +79,16 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
  iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
  
  iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
@@ -1735,6 +1735,7 @@ index 5fb0a52062e0..c07be8d9e0b0 100644
 +iokit/Kernel/MiniIOSurface.cpp			optional iokitcpp
 +iokit/Kernel/MiniIOMobileFramebuffer.cpp		optional iokitcpp
 +iokit/Kernel/hakios.gpu.cpp				optional iokitcpp
++iokit/Kernel/hakios.baseband.cpp			optional iokitcpp
 +iokit/Kernel/hakios.btservice.cpp			optional iokitcpp
 +iokit/Kernel/hakios.wlan.cpp			optional iokitcpp
 +iokit/Kernel/hakios.battery.cpp			optional iokitcpp

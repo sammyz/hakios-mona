@@ -82,6 +82,7 @@
 #include <sys/hakios.nas.h>
 #include <sys/hakios.qrtr.h>
 #include <sys/sysctl.h>
+#include "umi_baseband.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
@@ -117,6 +118,16 @@ static void rmtfs_stop(void);
 #define HAKIOS_SOC_BASE        0x00400000ul    /* where the loader says the phone's peripherals begin */
 
 static bool mpss_mona;                  /* true on Moto G Stylus 2025 ("mona" / SM6475 parrot) */
+static bool mpss_cc;                    /* true with mdm_cc=1: CommCenter bridge owns WDS/pdp_ip */
+static volatile bool mpss_gave_up;
+static volatile bool mpss_cc_ready;
+
+bool hakios_mpss_cc(void);
+bool
+hakios_mpss_cc(void)
+{
+	return mpss_cc;
+}
 
 static bool
 mpss_is_mona(void)
@@ -3372,7 +3383,7 @@ static thread_t link_thread_is;
 /* The name service's side: our servers, told of on hello and on lookup (the one there is: rmtfs, below). */
 static struct {
 	uint32_t service, instance, port;
-} our_servers[4];
+} our_servers[8];
 static uint32_t rmtfs_requests, rmtfs_reads, rmtfs_writes, rmtfs_sectors_read, rmtfs_sectors_written, rmtfs_refused;
 static uint32_t tftp_requests, tftp_served, tftp_refused, servreg_requests;
 
@@ -3476,6 +3487,9 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 		lck_mtx_unlock(&qrtr_lock);
 		printf("mpss: qrtr: a service: %u (%#x), version %u, instance %u, at node %u port %u\n", control->words[0],
 		    control->words[0], control->words[1] & 0xff, control->words[1] >> 8, control->words[2], control->words[3]);
+		if (mpss_cc) {
+			umi_bb_new_server(control->words[0], control->words[1], control->words[2], control->words[3]);
+		}
 		qrtr_tell(control->words[0], control->words[1], control->words[2], control->words[3], true);
 		break;
 	case QRTR_DEL_SERVER:
@@ -3491,6 +3505,9 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 			if (gone) {
 				printf("mpss: qrtr: service %u at node %u port %u has gone\n", qrtr_servers[i].service, qrtr_servers[i].node,
 				    qrtr_servers[i].port);
+				if (mpss_cc) {
+					umi_bb_del_server(qrtr_servers[i].service, qrtr_servers[i].node, qrtr_servers[i].port);
+				}
 				qrtr_tell(qrtr_servers[i].service, qrtr_servers[i].instance, qrtr_servers[i].node, qrtr_servers[i].port, false);
 			}
 		}
@@ -3570,6 +3587,10 @@ qrtr_input(const uint8_t *data, uint32_t length)
 
 		memcpy(&control, data + at, header.size < sizeof(control) ? header.size : sizeof(control));
 		qrtr_control(&header, &control);
+		return;
+	}
+	if (mpss_cc && header.type == QRTR_DATA &&
+	    umi_bb_qrtr(header.to_port, header.from_node, header.from_port, data + at, header.size)) {
 		return;
 	}
 	lck_mtx_lock(&qrtr_lock);
@@ -3699,9 +3720,83 @@ hakios_mpss_qrtr(void)
 	return glink.channel[CHANNEL_QRTR].open ? &qrtr_ops : NULL;
 }
 
-/* ---- the link's thread ----------------------------------------------------------------------------- */
+/* ---- CommCenter bridge callbacks (umi_baseband.h) ---- */
 
 static volatile bool link_wanted, link_runs;
+
+static void
+cc_bb_send(uint32_t local_port, uint32_t node, uint32_t port, const void *message, uint32_t length)
+{
+	if (glink.channel[CHANNEL_QRTR].open && length <= HAKIOS_QRTR_MAX) {
+		(void)qrtr_out_packet(QRTR_DATA, local_port, node, port, message, length);
+	}
+}
+
+static void
+cc_bb_release(uint32_t local_port)
+{
+	struct qrtr_control gone = { .command = QRTR_DEL_CLIENT, .words = { QRTR_US, local_port } };
+
+	if (qrtr_peer != 0 && glink.channel[CHANNEL_QRTR].open) {
+		(void)qrtr_out_packet(QRTR_DEL_CLIENT, local_port, qrtr_peer, QRTR_CONTROL, &gone, sizeof(gone));
+	}
+}
+
+int
+umi_bb_announce(uint32_t service, uint32_t version, uint32_t instance, uint32_t port)
+{
+	uint32_t inst = (version & 0xff) | (instance << 8);
+	int slot = -1;
+
+	for (unsigned i = 0; i < sizeof(our_servers) / sizeof(our_servers[0]); i++) {
+		if (our_servers[i].port == port && our_servers[i].service == service) {
+			slot = (int)i;
+			break;
+		}
+		if (our_servers[i].port == 0 && slot < 0) {
+			slot = (int)i;
+		}
+	}
+	if (slot < 0) {
+		return ENOSPC;
+	}
+	our_servers[slot].service = service;
+	our_servers[slot].instance = inst;
+	our_servers[slot].port = port;
+	if (qrtr_peer != 0 && qrtr_hellos > 0 && glink.channel[CHANNEL_QRTR].open) {
+		qrtr_announce(qrtr_peer, (unsigned)slot, false);
+	}
+	return 0;
+}
+
+void
+umi_modem_wake(void)
+{
+}
+
+int
+umi_modem_state(void)
+{
+	if (!link_runs) {
+		return 0;
+	}
+	return !mpss_gave_up && glink.channel[CHANNEL_QRTR].open ? 1 : 2;
+}
+
+int
+umi_modem_restart(void)
+{
+	tell("mpss: cc: modem restart requested (not implemented on mona yet)\n");
+	return 0;
+}
+
+unsigned
+umi_modem_restarts(void)
+{
+	return 0;
+}
+
+/* ---- the link's thread ----------------------------------------------------------------------------- */
 
 /* Everything the modem says once it runs: its SMP2P item, its queue, and from that the datagrams, handed on from here. */
 static void
@@ -3710,6 +3805,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 	struct smp2p words, last;
 	struct glink_packet *packet;
 	bool gave_up = false;
+	uint64_t cc_report_at = 0;
 
 	bzero(&last, sizeof(last));
 	dsp_words(&last);
@@ -3721,9 +3817,13 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 			dsp_listen(&words);
 			if ((dsp_state(&words) & DSP_FATAL) && !gave_up) {
 				gave_up = true;
+				mpss_gave_up = true;
 				printf("mpss: link: THE MODEM SAYS IT HAS GIVEN UP (\"slave-kernel\" = %#x)\n", dsp_state(&words));
 				show_crash_reason();
 				cellular_gone();
+				if (mpss_cc) {
+					umi_bb_modem_lost();
+				}
 				hakios_cell_session(false, 0, 0, 0, 0, 0, 0);   /* (iOS would keep using en1) */
 				ipa_space_faults("when the modem gave up");
 				hakios_cell_chip_log();
@@ -3751,6 +3851,17 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 		lck_mtx_lock(&qrtr_calling);
 		qrtr_fresh();
 		lck_mtx_unlock(&qrtr_calling);
+		if (mpss_cc && glink.channel[CHANNEL_QRTR].open) {
+			uint64_t now = now_us();
+
+			(void)umi_bb_poll(cc_bb_send, cc_bb_release);
+			if (cc_report_at == 0) {
+				cc_report_at = now;
+			} else if (now - cc_report_at >= 30000000ull) {
+				cc_report_at = now;
+				umi_bb_report((unsigned)(now / 1000000ull));
+			}
+		}
 	}
 	link_runs = false;
 	thread_terminate(current_thread());
@@ -6012,7 +6123,7 @@ wds_server(__unused void *context, bool arrived, uint32_t service, __unused uint
 static void
 wds_open(void)
 {
-	if (wds_port == NULL && !data_off()) {
+	if (wds_port == NULL && !data_off() && !mpss_cc) {
 		wds_port = qrtr_open(wds_receive, wds_server, NULL);
 		if (wds_port != NULL) {
 			qrtr_lookup(wds_port, QMI_WDS, 0, 0);
@@ -6515,6 +6626,20 @@ step_nas(void)
 			nas_polls += hakios_nas_client_poll(&nas) == 0;
 		}
 		wds_advance();          /* bind / start / retry the data session on its own clock */
+		if (mpss_cc && !mpss_cc_ready) {
+			bool dpm_ok = option("modem_dpm_off") || dpm_done;
+			bool wda_ok = option("modem_wda_off") || wda_done;
+			if (dpm_ok && wda_ok && (cellular_sim == 2 || now_us() - began > 35000000ull)) {
+				mpss_cc_ready = true;
+				tell("mpss: cc: handing modem to CommCenter (sim=%d, dpm=%d, wda=%d, ipa=%d)\n",
+				    cellular_sim, dpm_open, wda_set, hakios_ipa_data_ready());
+				if (hakios_ipa_data_ready()) {
+					umi_bb_link(32768);
+				}
+				umi_bb_modem_ready();
+				break;
+			}
+		}
 		sleep_ms(1000);
 		if (nas.state.registered && nas.state.has_signal) {
 			if (!registered) {
@@ -7117,7 +7242,11 @@ hakios_mpss_init(void)
 	thread_t thread;
 
 	PE_parse_boot_argn("modem_step", &last_step, sizeof(last_step));
-	if (last_step == 0 && (!PE_parse_boot_argn("modem", &on, sizeof(on)) || on != 1)) {
+	mpss_cc = option("mdm_cc");
+	if (mpss_cc) {
+		umi_bb_publish();
+	}
+	if (last_step == 0 && !mpss_cc && (!PE_parse_boot_argn("modem", &on, sizeof(on)) || on != 1)) {
 		return;
 	}
 	mpss_mona = mpss_is_mona();

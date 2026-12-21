@@ -1468,11 +1468,41 @@ main(int argc, char **argv, char **envp)
 			}
 			check(ok, "the spatial mixer's impulse responses under /System/Library/Audio/Tunings");
 		}
+		if (stat(in_image("/preboot"), &st) == 0) {
+			if (stat("/private/preboot", &st) != 0) {
+				(void)synthetic_dir("/private/preboot");
+			}
+			check(bind_dir(in_image("/preboot"), "/private/preboot"),
+			    "baseband preboot tree on /private/preboot");
+			if (stat(in_image("/usrlocal"), &st) == 0) {
+				if (stat("/usr/local", &st) != 0) {
+					(void)synthetic_dir("/usr/local");
+				}
+				check(bind_dir(in_image("/usrlocal"), "/usr/local"),
+				    "baseband standalone firmware on /usr/local");
+			}
+		}
+		if (stat(in_image("/carrier"), &st) == 0) {
+			if (stat("/System/Library/Carrier Bundles", &st) != 0) {
+				(void)synthetic_dir("/System/Library/Carrier Bundles");
+			}
+			check(bind_dir(in_image("/carrier"), "/System/Library/Carrier Bundles"),
+			    "carrier bundles on /System/Library/Carrier Bundles");
+		}
 	}
 
 	show_system();
 	mount_writable();
 	restore_var();
+	if (boot_arg("mdm_ims") != NULL && strcmp(boot_arg("mdm_ims"), "1") == 0) {
+		(void)mkdir("/private/var/db", 0755);
+		(void)mkdir("/private/var/db/hakios-voice", 0755);
+		int fd = open("/private/var/db/hakios-voice/ims-on", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (fd >= 0) {
+			close(fd);
+			printf("  mdm_ims=1: created /private/var/db/hakios-voice/ims-on\n");
+		}
+	}
 	test_files();
 	test_writable();
 	test_memory();
