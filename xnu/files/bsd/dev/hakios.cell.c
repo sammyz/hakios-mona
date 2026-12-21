@@ -17,11 +17,13 @@
  * The interface gets a /24 around its address with the router at its .1 (or .2): any router will
  * do, since every packet goes to the modem anyway.
  */
+#include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/kpi_mbuf.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/hakios.net.h>
 #include <sys/hakios.ipa.h>
@@ -295,6 +297,53 @@ cell_poll(void)
 	}
 	return got;
 }
+
+/* kern.hakios.cellular_traffic: what went through, now. */
+static int
+cell_data_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char line[512];
+	size_t n;
+
+	n = (size_t)snprintf(line, sizeof(line), "%s; packets to the modem %llu, from it %llu, dropped %llu out %llu in, not IPv4 %llu; IPA: ",
+	    session.up ? "session up" : "no session", cell_count.to_modem, cell_count.from_modem, cell_count.dropped_out,
+	    cell_count.dropped_in, cell_count.not_ip4);
+	if (n < sizeof(line)) {
+		if (hakios_ipa_data_ready()) {
+			hakios_ipa_status(line + n, sizeof(line) - n);
+		} else {
+			snprintf(line + n, sizeof(line) - n, "no data path");
+		}
+	}
+	return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
+SYSCTL_DECL(_kern_hakios);
+static int
+cell_chip_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char *text = kalloc_data(4096, Z_WAITOK | Z_ZERO);
+	int error;
+
+	hakios_ipa_chip(text, 4096);
+	/* line by line to the log (a remote shell's sysctl takes 1 KB); the caller gets a word */
+	for (char *line = text, *end; req->oldptr != USER_ADDR_NULL && *line != 0; line = end) {
+		for (end = line; *end != 0 && *end != '\n'; end++) {
+		}
+		printf("cell: chip: %.*s\n", (int)(end - line), line);
+		if (*end != 0) {
+			end++;
+		}
+	}
+	error = SYSCTL_OUT(req, "in the log", 11);
+	kfree_data(text, 4096);
+	return error;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cellular_chip, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, cell_chip_sysctl, "A",
+    "the IPA's own state");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, cellular_traffic, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, cell_data_sysctl, "A",
+    "the data session's packets");
 
 static struct hakios_net_link cell_link = {
 	.name = "the modem through the IPA",

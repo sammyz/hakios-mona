@@ -444,7 +444,7 @@ do_put(int fd, const char *path, const char *size_text, const char *pending, siz
 		(void)mkdir(dir, 0755);
 		*slash = '/';
 	}
-	out = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	out = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
 	left = size;
 	if (pending_size > 0 && left > 0) {
 		used = pending_size < (size_t)left ? pending_size : (size_t)left;

@@ -21,6 +21,10 @@
  *                         started with wifi=1, wait for the radio's interface (en0) to appear,
  *                         and ask for it to be configured by DHCP ("dhcp en0") only if configd
  *                         has no network service of its own for it; else nothing
+ *   cell                  what the job com.hakios.cell runs: with the modem started (modem=1), wait for the link of
+ *                         its interface (en1, bsd/dev/hakios.cell.c), which comes with the data session, and ask
+ *                         for DHCP on it. configd makes no service for it by itself: there is no IOKit object
+ *                         behind it. The service comes after the Wi-Fi's: that one is used while it is there
  *   watch SECONDS         for so long, say when configd's store changes what tells an interface's
  *                         state: State:/Network/Service/.../IPv4, State:/Network/Interface/en0/...,
  *                         State:/Network/Global/IPv4 (the key, whether it is there, the names in it;
@@ -429,6 +433,42 @@ wifi(void)
 	dhcp("en0");
 }
 
+/* With the modem started: DHCP on en1 once its link is up (the data session). */
+static void
+cell(void)
+{
+	char arguments[1024] = "";
+	size_t size = sizeof(arguments) - 1;
+	double start = seconds();
+	bool wanted = false, up = false;
+
+	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) != 0) {
+		return;
+	}
+	for (const char *word = strtok(arguments, " "); word != NULL; word = strtok(NULL, " ")) {
+		wanted |= strncmp(word, "modem=", 6) == 0 && atoi(word + 6) != 0;
+	}
+	while (wanted && !up && seconds() - start < 600) {
+		SCDynamicStoreRef session = SCDynamicStoreCreate(NULL, CFSTR("net_test"), NULL, NULL);
+
+		if (session != NULL) {
+			NSDictionary *link = CFBridgingRelease(SCDynamicStoreCopyValue(session, CFSTR("State:/Network/Interface/en1/Link")));
+
+			up = [link isKindOfClass:NSDictionary.class] && [link[@"Active"] boolValue];
+			CFRelease(session);
+		}
+		if (!up) {
+			usleep(1000000);
+		}
+	}
+	if (up) {
+		printf("net_test: cell: en1's link is up after %.0f s: DHCP asked for\n", seconds() - start);
+		dhcp("en1");
+	} else if (wanted) {
+		printf("net_test: cell: no link on en1 after %.0f s: no mobile data\n", seconds() - start);
+	}
+}
+
 /* ---- watch ------------------------------------------------------------------------------------------ */
 
 static double watch_start;
@@ -582,6 +622,8 @@ main(int argc, char **argv)
 				usleep((useconds_t)(atof(argv[++i]) * 1e6));
 			} else if (strcmp(step, "wifi") == 0) {
 				wifi();
+			} else if (strcmp(step, "cell") == 0) {
+				cell();
 			} else if (strcmp(step, "watch") == 0 && i + 1 < argc) {
 				watch(atof(argv[++i]));
 			} else if (strcmp(step, "wrongjoin") == 0) {

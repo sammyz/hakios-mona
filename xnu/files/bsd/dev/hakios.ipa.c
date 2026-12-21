@@ -69,7 +69,7 @@ ipa_is_mona(void)
 }
 
 #define IPA_REGS_PHYS           (ipa_mona ? 0x03f40000ull : 0x01e40000ull)
-#define IPA_REGS_SIZE           (ipa_mona ? 0x2000 : 0x1000) /* ep 23 at 0x1008 + 0x80*23 = 0x1b88 */
+#define IPA_REGS_SIZE           (ipa_mona ? 0x10000 : 0x1000) /* (mona: the interrupts at 0xc000 too); ep 23 at 0x1008 + 0x80*23 = 0x1b88 */
 #define GSI_PHYS                (ipa_mona ? 0x03e04000ull : 0x01e04000ull)
 #define GSI_FROM                0xc000          /* inter-EE masks (0xc01c/0xc020) through scratch (0x25400/0x12400) */
 #define GSI_SIZE                (ipa_mona ? 0x1a000 : 0x7000)
@@ -131,6 +131,8 @@ gsi_wr(uint32_t offset, uint32_t value)
 #define CNTXT_GSI_IRQ_CLR       (ipa_mona ? 0x25214 : 0x12128)
 #define CNTXT_INTSET            (ipa_mona ? 0x25220 : 0x12180)
 #define ERROR_LOG               (ipa_mona ? 0x25240 : 0x12200)
+#define GSI_GENERIC_CMD         0x25018         /* mona only */
+#define GSI_SCRATCH_0           0x25400
 #define ERROR_LOG_CLR           (ipa_mona ? 0x25244 : 0x12210)
 #define INTER_EE_SRC_CH_IRQ_MSK (ipa_mona ? 0xc01c : 0xc020)
 #define INTER_EE_SRC_EV_CH_IRQ_MSK (ipa_mona ? 0xc028 : 0xc024)
@@ -166,6 +168,7 @@ gsi_wr(uint32_t offset, uint32_t value)
 #define ENDP_INIT_RSRC_GRP(ep)  ENDP_OFF(ep, 0x38)
 #define ENDP_INIT_SEQ(ep)       ENDP_OFF(ep, 0x3c)
 #define ENDP_STATUS(ep)         ENDP_OFF(ep, 0x40)
+#define ENDP_INIT_PROD_CFG(ep)  ENDP_OFF(ep, 0x68)      /* v5.0+: which of the two transmitters serves a receive endpoint */
 #define ENDP_FILTER_CACHE_CFG(ep) ENDP_OFF(ep, 0x5c)
 #define IPA_SHARED_MEM_SIZE     (ipa_mona ? 0x40 : 0x54)
 #define IPA_FILT_ROUT_HASH_FLUSH (ipa_mona ? 0x404 : 0x14c) /* FILT_ROUT_CACHE_FLUSH on v5.0+ */
@@ -257,7 +260,7 @@ static struct channel *channels[] = { &command, &lan_rx, &modem_tx, &modem_rx };
 #define AGGR_LIMIT_KB           12              /* the IPA closes a receive buffer once this much is in it (a page holds another 4 KB packet) */
 #define AGGR_TIME_TICKS         5               /* ... or after 5 ticks of the first pulse generator: 500 us (TIMERS_PULSE_GRAN_CFG gran 0 = 100 us) */
 
-static bool ready, trace;
+static bool ready, trace, status_wanted;
 static uint32_t mem_offset;                     /* the local memory's offset within the IPA's shared memory */
 static struct dma table, zero;                  /* the tables' page (below) and a page of zeros */
 
@@ -281,6 +284,17 @@ static inline struct tre *
 tre_at(const struct channel *ch, uint32_t index)
 {
 	return (struct tre *)(ch->tre_ring.virt + (index % ch->slots) * ELEMENT_SIZE);
+}
+
+/*
+ * The most TREs a ring may hold at once: all but one. With every slot filled the write pointer is back at the read
+ * pointer, and to the GSI the ring is EMPTY: the receive channels had no buffer at all, so nothing was ever delivered
+ * (Motorola's gsi.c: max_num_elem = len / elem_sz - 1).
+ */
+static inline uint32_t
+ring_most(const struct channel *ch)
+{
+	return ch->slots - 1;
 }
 
 static bool
@@ -397,6 +411,9 @@ channel_setup(struct channel *ch)
 	gsi_wr(CH_CNTXT(c, 3), (uint32_t)(ch->tre_ring.phys >> 32));
 	/* QOS: the command channel gets the lowest round-robin weight and no escape buffer; the doorbell counts bytes */
 	value = (ch->command ? 0xf : 0) | (ch->command ? 0 : 1u << 10 /* PREFETCH_MODE: escape buffer only */) | 1u << 24;
+	if (ipa_mona && (ch == &modem_tx || ch == &modem_rx)) {
+		value = 2u << 10 /* smart prefetch */ | 3u << 16 /* its threshold */ | 1u << 24;     /* (ipa3_ep_mapping, 5.2) */
+	}
 	gsi_wr(CH_QOS(c), value);
 	/* the GPI scratch: the most outstanding TREs (in bytes), the threshold 2 TREs */
 	gsi_wr(CH_SCRATCH(c, 0), (ch->tlv * ELEMENT_SIZE) << 16);
@@ -404,6 +421,33 @@ channel_setup(struct channel *ch)
 	gsi_wr(CH_SCRATCH(c, 2), 0);
 	gsi_wr(CH_SCRATCH(c, 3), gsi_rd(CH_SCRATCH(c, 3)) & 0xffff);
 	return true;
+}
+
+/*
+ * mona: flow control of a channel to the IPA, a "generic command" to the GSI (Motorola's gsi.c gsi_flow_control_ee() and
+ * gsi_query_flow_control_state_ee(), the layout of GSI 3.0). A channel under flow control is started but reads nothing.
+ * `secondary` is the modem's side of it: only asked about, never changed here.
+ * Returns the answer's code (1: done; 0: none came) | value << 4 (for the query 0: primary, 1: secondary, 2: pending).
+ */
+#define GSI_FLOW_RELEASE        4
+#define GSI_FLOW_QUERY          5
+
+static uint32_t
+gsi_flow(const struct channel *ch, uint32_t opcode, bool secondary)
+{
+	uint32_t answer = 0;
+
+	gsi_wr(GSI_SCRATCH_0, gsi_rd(GSI_SCRATCH_0) & ~(7u << 5 | 7u << 10));
+	gsi_wr(GSI_GENERIC_CMD, opcode | (uint32_t)ch->id << 5 | 0u << 13 /* this processor */ | (secondary ? 1u << 24 : 0));
+	for (unsigned us = 0; us < 50000; us += 100) {
+		answer = gsi_rd(GSI_SCRATCH_0);
+		if ((answer >> 5) & 7) {
+			break;
+		}
+		delay_for_interval(100, NSEC_PER_USEC);
+	}
+	gsi_wr(CNTXT_GLOB_IRQ_CLR, 1u << 1);            /* (GP_INT1 tells of the answer; masked) */
+	return ((answer >> 5) & 7) | ((answer >> 10) & 7) << 4;
 }
 
 /* As Linux's ipa_endpoint_program() for IPA 4.11, with no checksum offload and no status. */
@@ -451,12 +495,16 @@ endpoint_program(const struct channel *ch)
 	} else {
 		ipa_wr(ENDP_INIT_DEAGGR(ep), 0);
 	}
-	/* v5.0 (ipa_data-v5.0.c:146): AP_MODEM_RX uses DST_DL group 1; others use group 0 */
+	if (ipa_mona && !ch->to_ipa) {
+		ipa_wr(ENDP_INIT_PROD_CFG(ep), 0);      /* IPA_TX_INSTANCE_UL, as all of 5.2's */
+	}
+	/* 5.2: what comes from the modem is in the group DL (1), the others in UL (0) */
 	ipa_wr(ENDP_INIT_RSRC_GRP(ep), (!ch->to_ipa && ch == &modem_rx && ipa_mona) ? 1 : 0);
 	if (ch->to_ipa) {
 		ipa_wr(ENDP_INIT_SEQ(ep), ch->command ? 0 /* DMA */ : 4 /* 2_PASS_SKIP_LAST_UC */);
 	}
-	ipa_wr(ENDP_STATUS(ep), 0);                     /* no status packets */
+	/* no status packets; with modem_ipa_status=1 the IPA tells the LAN endpoint what it did with each packet to the modem */
+	ipa_wr(ENDP_STATUS(ep), ch == &modem_tx && status_wanted ? 1u | (uint32_t)lan_rx.endpoint << 1 : 0);
 }
 
 /* The TRE at `index` of the channel's ring, filled and written out; the doorbell is rung separately. */
@@ -544,7 +592,7 @@ ipa_command(const char *what, uint8_t opcode, const void *payload, size_t size)
 	uint32_t slot = command.next % command.slots;
 	struct command_done waiting = { .tre = command.tre_ring.phys + slot * ELEMENT_SIZE };
 
-	if (size > command.buffer_size || command.next - command.done >= command.slots) {
+	if (size > command.buffer_size || command.next - command.done >= ring_most(&command)) {
 		return false;
 	}
 	memcpy((void *)slot_virt(&command, slot), payload, size);
@@ -583,8 +631,9 @@ ipa_command(const char *what, uint8_t opcode, const void *payload, size_t size)
  * headers 0x688, 0x440 bytes in all.
  */
 #define FILTERED_ENDPOINTS      ((1ull << 2) | (1ull << 5) | (1ull << 8))
-#define FILTERED_ENDPOINTS_V5   ((1ull << 2) | (1ull << 12) | (1ull << 15)) /* ipa_data-v5.0.c:120,164,179 */
-#define FILTER_ENTRIES          4               /* the bitmap and one per filtering endpoint */
+/* 5.2: USB, modem transmit, WLAN2 and two of the modem's (support_flt in ipa3_ep_mapping[IPA_5_2], without the test ones) */
+#define FILTERED_ENDPOINTS_V5   ((1ull << 0) | (1ull << 2) | (1ull << 5) | (1ull << 7) | (1ull << 10))
+#define FILTER_ENTRIES          (ipa_mona ? 6u : 4u)    /* the bitmap and one per filtering endpoint */
 #define ROUTE_ENTRIES           (ipa_mona ? 19u : 15u) /* v5.0: 0x98 / 8 = 19 entries */
 
 static bool
@@ -611,8 +660,8 @@ tables_setup(void)
 		uint32_t flush;
 	};
 	static const struct table_layout v4_11 = { 0x488, 0x508, 0x588, 0x608, 0x288, 0x308, 0x388, 0x408, 0x688, 0x440, 0x1111 };
-	static const struct table_layout v5_0 = { 0x1488, 0x1528, 0x15c8, 0x1668, 0x1288, 0x1308, 0x1388, 0x1408, 0x1708, 0x420, 0x11 };
-	const struct table_layout *l = ipa_mona ? &v5_0 : &v4_11;
+	static const struct table_layout v5_2 = { 0x488, 0x528, 0x5c8, 0x668, 0x288, 0x308, 0x388, 0x408, 0x708, 0x420, 0x11 };   /* ipa_5_2_mem_part */
+	const struct table_layout *l = ipa_mona ? &v5_2 : &v4_11;
 	uint64_t *t = (uint64_t *)table.virt;
 	struct {
 		uint64_t hdr_table_addr;
@@ -675,9 +724,9 @@ receive_event(struct channel *ch, const struct event *e, void *context)
 		}
 		return;
 	}
-	if (slot != ch->next % ch->slots) {
+	if (slot != (ch->next + 1) % ch->slots) {       /* the oldest is after the one empty slot */
 		if (ch->errors++ < 4) {
-			printf("ipa: %s: slot %u finished while slot %u was expected\n", ch->name, slot, ch->next % ch->slots);
+			printf("ipa: %s: slot %u finished while slot %u was expected\n", ch->name, slot, (ch->next + 1) % ch->slots);
 		}
 	}
 	buffer = (const uint8_t *)slot_virt(ch, slot);
@@ -710,9 +759,17 @@ receive_event(struct channel *ch, const struct event *e, void *context)
 			at += 4 + packet;
 		}
 	} else {
-		ch->packets++;                          /* the LAN endpoint: looked at, dropped */
+		/* the LAN endpoint: looked at, dropped. A status (opcode 1, 32 bytes) has no address of anybody in it */
+		if (status_wanted && length >= 32 && buffer[0] == 1 && ch->packets < 24) {
+			const uint32_t *w = (const uint32_t *)(const void *)buffer;
+
+			printf("ipa: status: exception %#x, mask %#x, %u bytes, endpoint %u to %u; words %08x %08x %08x %08x %08x %08x %08x %08x "
+			    "(%u bytes in all)\n", buffer[1], buffer[2] | buffer[3] << 8, buffer[4] | buffer[5] << 8, buffer[6], buffer[7],
+			    w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], length);
+		}
+		ch->packets++;
 	}
-	/* the slot posted again -- the one at the ring's next TRE, which is this one while the hardware finishes in order */
+	/* the ring's empty slot is posted, and this one becomes the empty one (the hardware finishes in order) */
 	receive_post(ch, ch->next % ch->slots);
 	channel_doorbell(ch);
 }
@@ -740,7 +797,7 @@ hakios_ipa_transmit(uint8_t mux, const void *packet, size_t length)
 	}
 	lck_mtx_lock(&ipa_lock);
 	channel_events(ch, transmit_event, NULL);
-	if (ch->next - ch->done >= ch->slots) {
+	if (ch->next - ch->done >= ring_most(ch)) {
 		ch->dropped++;
 		lck_mtx_unlock(&ipa_lock);
 		return false;
@@ -781,12 +838,31 @@ hakios_ipa_poll(void (*receive)(uint8_t mux, const uint8_t *packet, size_t lengt
 	return rc.packets;
 }
 
+/* The endpoints and channels of the IPA that is here (redwood's are the initial ones). */
+static void
+numbers_choose(void)
+{
+	ipa_mona = ipa_is_mona();
+	if (ipa_mona) {
+		/*
+		 * mona's IPA is a 5.2 (its device tree: qcom,ipa-hw-ver 0x17), which has other endpoints and channels
+		 * than 5.0: Motorola's dataipa driver, ipa_utils.c, ipa3_ep_mapping[IPA_5_2][IPA_CLIENT_APPS_CMD_PROD,
+		 * _LAN_CONS, _WAN_PROD, _WAN_CONS]. (TLV count 25 fits in slots=64: 2*25-1 = 49 <= 64)
+		 */
+		command.id = 6; command.endpoint = 9;
+		lan_rx.id = 7; lan_rx.endpoint = 11;
+		modem_tx.id = 5; modem_tx.endpoint = 2; modem_tx.tlv = 25;
+		modem_rx.id = 9; modem_rx.endpoint = 18;
+	}
+}
+
 /* For the modem's Data Port Mapper (hakios.mpss.c: DPM Open Port). The numbers are set for the phone when the data path starts. */
 void
 hakios_ipa_modem_endpoints(uint32_t *to_modem, uint32_t *from_modem)
 {
+	numbers_choose();                               /* (the data path may be off: modem_ipa_data_off) */
 	*to_modem = modem_tx.endpoint;
-	*from_modem = ipa_is_mona() ? 23 : modem_rx.endpoint;      /* (the data path may be off: modem_ipa_data_off) */
+	*from_modem = modem_rx.endpoint;
 }
 
 bool
@@ -806,6 +882,65 @@ hakios_ipa_status(char *to, size_t size)
 
 /* ---- setting up ---------------------------------------------------------------------------------- */
 
+/*
+ * mona: what the hardware itself says (kern.hakios.cellular_chip): how far it is in the ring to the modem, its error
+ * flags, the two modem endpoints' registers as they are now (the modem may change them), and the filter and route
+ * tables' entries. Changes nothing; no packet's contents.
+ */
+void
+hakios_ipa_chip(char *to, size_t size)
+{
+	static vm_offset_t sram;
+	static const uint16_t state[] = { 0x94, 0x98, 0xa4, 0xac, 0xb0, 0xb4, 0xb8, 0xdc }, tables[][2] = {
+		{ 0x288, 6 }, { 0x308, 6 }, { 0x488, 19 }, { 0x528, 19 } };
+	size_t n = 0;
+
+	to[0] = 0;
+	if (!ipa_mona || !ready) {
+		return;
+	}
+	if (sram == 0) {
+		sram = ml_io_map(0x03f50000, 0x4000);
+	}
+#define SAY(...) do { if (n < size) { n += (size_t)snprintf(to + n, size - n, __VA_ARGS__); } } while (0)
+	for (unsigned i = 0; i < 4; i++) {
+		struct channel *ch = channels[i];
+
+		SAY("%s: filled %u done %u; ring %#llx, channel read %#x %#x write %#x %#x, events ring %#llx at %#x\n", ch->name, ch->next,
+		    ch->done, ch->tre_ring.phys, gsi_rd(CH_CNTXT(ch->id, 4)), gsi_rd(CH_CNTXT(ch->id, 5)), gsi_rd(CH_CNTXT(ch->id, 6)),
+		    gsi_rd(CH_CNTXT(ch->id, 7)), ch->event_ring.phys, gsi_rd(EV_CNTXT(ch->ring_id, 4)));
+		SAY(" context 0 %#x qos %#x scratch %#x %#x; flow control %#x %#x; endpoint %u:", gsi_rd(CH_CNTXT(ch->id, 0)), gsi_rd(CH_QOS(ch->id)),
+		    gsi_rd(CH_SCRATCH(ch->id, 0)), gsi_rd(CH_SCRATCH(ch->id, 1)), ch == &modem_tx ? gsi_flow(ch, GSI_FLOW_QUERY, false) : 0,
+		    ch == &modem_tx ? gsi_flow(ch, GSI_FLOW_QUERY, true) : 0, ch->endpoint);
+		for (unsigned r = 0; r < 0x80; r += 4) {
+			SAY(" %x", ipa_rd(ENDP_OFF(ch->endpoint, r)));
+		}
+		SAY("\n");
+	}
+	SAY("interrupts %#x (enabled %#x), GSI global %#x general %#x error %#x; state", ipa_rd(0xc008), ipa_rd(0xc00c),
+	    gsi_rd(CNTXT_GLOB_IRQ_STTS), gsi_rd(CNTXT_GSI_IRQ_STTS), gsi_rd(ERROR_LOG));
+	for (unsigned i = 0; i < sizeof(state) / sizeof(state[0]); i++) {
+		SAY(" %x:%x", state[i], ipa_rd(state[i]));
+	}
+	for (unsigned i = 0; sram != 0 && i < sizeof(tables) / sizeof(tables[0]); i++) {
+		SAY("\ntable %#x (nothing: %#llx):", tables[i][0], table.phys);
+		for (unsigned e = 0; e < tables[i][1]; e++) {
+			volatile uint32_t *w = (volatile uint32_t *)(sram + mem_offset + tables[i][0] + 8 * e);
+
+			SAY(" %llx", (uint64_t)w[1] << 32 | w[0]);
+		}
+	}
+	SAY("\nstatistics:");
+	for (uint32_t at = 0x1868; sram != 0 && at < 0x2890; at += 4) {
+		uint32_t v = *(volatile uint32_t *)(sram + mem_offset + at);
+
+		if (v != 0 && v != 0xdeadbeef) {
+			SAY(" %x:%x", at, v);
+		}
+	}
+#undef SAY
+}
+
 bool
 hakios_ipa_data_setup(void)
 {
@@ -823,26 +958,17 @@ hakios_ipa_data_setup(void)
 			return false;
 		}
 		off = 0;
-		if (ipa_is_mona() && (!PE_parse_boot_argn("modem_data_on", &off, sizeof(off)) || off == 0)) {
-			printf("ipa: no data path on mona without modem_data_on=1 (the IPA does not take our commands yet)\n");
-			return false;
-		}
-		off = 0;
 		PE_parse_boot_argn("modem_ipa_data_trace", &off, sizeof(off));
 		trace = off != 0;
+		off = 0;
+		PE_parse_boot_argn("modem_ipa_status", &off, sizeof(off));
+		status_wanted = off != 0;
 	}
 	if (PAGE_SIZE != RECEIVE_BUFFER) {
 		printf("ipa: pages of %lu bytes, not %u: no data path\n", (unsigned long)PAGE_SIZE, RECEIVE_BUFFER);
 		return false;
 	}
-	ipa_mona = ipa_is_mona();
-	if (ipa_mona) {
-		/* ipa_data-v5.0.c:65-156 (TLV count 25 fits in slots=64: 2*25-1 = 49 <= 64) */
-		command.id = 12; command.endpoint = 14;
-		lan_rx.id = 13; lan_rx.endpoint = 16;
-		modem_tx.id = 11; modem_tx.endpoint = 2; modem_tx.tlv = 25;
-		modem_rx.id = 1; modem_rx.endpoint = 23;
-	}
+	numbers_choose();
 	if (ipa_regs == 0) {
 		ipa_regs = ml_io_map(IPA_REGS_PHYS, IPA_REGS_SIZE);
 		gsi_regs = ml_io_map(GSI_PHYS + GSI_FROM, GSI_SIZE);
@@ -889,11 +1015,18 @@ hakios_ipa_data_setup(void)
 		}
 		ch->started = true;
 		if (!ch->to_ipa) {
-			for (uint32_t slot = 0; slot < ch->slots; slot++) {
+			for (uint32_t slot = 0; slot < ring_most(ch); slot++) {
 				receive_post(ch, slot);
 			}
 			channel_doorbell(ch);
 		}
+	}
+	if (ipa_mona) {
+		uint32_t before = gsi_flow(&modem_tx, GSI_FLOW_QUERY, false), theirs = gsi_flow(&modem_tx, GSI_FLOW_QUERY, true);
+		uint32_t release = gsi_flow(&modem_tx, GSI_FLOW_RELEASE, false);
+
+		printf("ipa: flow control of the channel to the modem: asked %#x (primary) %#x (secondary); released: %#x; now %#x\n",
+		    before, theirs, release, gsi_flow(&modem_tx, GSI_FLOW_QUERY, false));
 	}
 	if (!tables_setup()) {
 		printf("ipa: the IPA does not take its tables: no data path (the channels stay)\n");

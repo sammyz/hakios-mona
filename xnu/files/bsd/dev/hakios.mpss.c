@@ -232,15 +232,11 @@ option(const char *name)
 	return PE_parse_boot_argn(name, &value, sizeof(value)) && value != 0;
 }
 
-/*
- * No data session: asked for (modem_data_off=1), and always on mona unless modem_data_on=1. There the IPA does not take
- * this processor's commands yet, and a session with nobody at its other end makes the modem give up 13 s after it
- * registers (ds_rmnet_meta_sm.c:5650).
- */
+/* No data session: modem_data_off=1. */
 static bool
 data_off(void)
 {
-	return option("modem_data_off") || (mpss_mona && !option("modem_data_on"));
+	return option("modem_data_off");
 }
 
 static void cellular_gone(void);
@@ -2014,7 +2010,7 @@ ipa_status(const char *when)
 	shared = rd(ipa_regs.base + (mpss_mona ? 0x40 : 0x54));          /* SHARED_MEM_SIZE: 0x40 on v5.0, 0x54 on v4.11 */
 	ipa_mem_offset = 8 * (shared >> 16);
 	hw_size = 8 * (shared & 0xffffu);
-	uc_off = ipa_mem_offset + (mpss_mona ? 0x1000u : 0u);           /* IPA_MEM_UC_SHARED: after 4 KB UC_EVENT_RING on v5.0 */
+	uc_off = ipa_mem_offset;                                        /* first of all on 4.11 and 5.2 (5.0 has an event ring before) */
 	if ((uint64_t)uc_off + 0x28u <= ipa_sram.size) {
 		uc0 = rd(ipa_sram.base + uc_off + 0x00);                /* command (byte 0) */
 		uc3 = rd(ipa_sram.base + uc_off + 0x0c);                /* response (byte 0) */
@@ -2050,16 +2046,16 @@ ipa_memory_init(void)
 		{ 0x0288, 2 }, { 0x0308, 2 }, { 0x0388, 2 }, { 0x0408, 2 }, { 0x0488, 2 }, { 0x0508, 2 }, { 0x0588, 2 }, { 0x0608, 2 },
 		{ 0x0688, 2 }, { 0x0ad0, 2 }, { 0x1794, 1 }, { 0x1cf4, 1 }, { 0x27d8, 2 }, { 0x3000, 1 },
 	};
-	/* IPA v5.0+ layout (motorola-kernel/drivers/net/ipa/data/ipa_data-v5.0.c:311-436): UC area ends at 0x1280, PDN_CONFIG at 0x4fe8 */
-	static const struct ipa_sram_canary regions_5_0[] = {
-		{ 0x1288, 2 }, { 0x1308, 2 }, { 0x1388, 2 }, { 0x1408, 2 }, { 0x1488, 2 }, { 0x1528, 2 }, { 0x15c8, 2 }, { 0x1668, 2 },
-		{ 0x1708, 2 }, { 0x1b40, 2 }, { 0x2868, 2 }, { 0x2918, 2 }, { 0x2cd0, 2 }, { 0x3898, 2 }, { 0x4ee8, 2 },
+	/* mona: IPA 5.2 (ipa_5_2_mem_part in Motorola's dataipa, ipa_utils.c; the canaries of _ipa_init_sram_v3()) */
+	static const struct ipa_sram_canary regions_5_2[] = {
+		{ 0x0288, 2 }, { 0x0308, 2 }, { 0x0388, 2 }, { 0x0408, 2 }, { 0x0488, 2 }, { 0x0528, 2 }, { 0x05c8, 2 }, { 0x0668, 2 },
+		{ 0x0708, 2 }, { 0x0b40, 2 }, { 0x1868, 2 }, { 0x2898, 2 }, { 0x3ee8, 2 },
 	};
-	const struct ipa_sram_canary *regions = mpss_mona ? regions_5_0 : regions_4_11;
-	unsigned rcount = mpss_mona ? sizeof(regions_5_0) / sizeof(regions_5_0[0]) : sizeof(regions_4_11) / sizeof(regions_4_11[0]);
-	uint32_t from = mpss_mona ? 0x1288u : 0x0288u;
-	uint32_t size = mpss_mona ? 0x5000u : 0x3000u;
-	uint32_t proc_ctx = mpss_mona ? 0x1b40u : 0x0ad0u;
+	const struct ipa_sram_canary *regions = mpss_mona ? regions_5_2 : regions_4_11;
+	unsigned rcount = mpss_mona ? sizeof(regions_5_2) / sizeof(regions_5_2[0]) : sizeof(regions_4_11) / sizeof(regions_4_11[0]);
+	uint32_t from = 0x0288u;
+	uint32_t size = mpss_mona ? 0x3fe8u : 0x3000u;
+	uint32_t proc_ctx = mpss_mona ? 0x0b40u : 0x0ad0u;
 	uint32_t proc_reg = mpss_mona ? 0x478u : 0x1e8u;
 
 	need(&ipa_sram);
@@ -2113,12 +2109,8 @@ ipa_memory_init(void)
 #define IPA5_TIMERS_PULSE_GRAN_CFG 0x4b4
 #define IPA5_SRC_RSRC_GRP_01(n) (0x500 + 0x20 * (n))
 #define IPA5_SRC_RSRC_GRP_23(n) (0x504 + 0x20 * (n))
-#define IPA5_SRC_RSRC_GRP_45(n) (0x508 + 0x20 * (n))
-#define IPA5_SRC_RSRC_GRP_67(n) (0x50c + 0x20 * (n))
 #define IPA5_DST_RSRC_GRP_01(n) (0x600 + 0x20 * (n))
 #define IPA5_DST_RSRC_GRP_23(n) (0x604 + 0x20 * (n))
-#define IPA5_DST_RSRC_GRP_45(n) (0x608 + 0x20 * (n))
-#define IPA5_DST_RSRC_GRP_67(n) (0x60c + 0x20 * (n))
 #define RSRC(xmin, xmax, ymin, ymax) ((uint32_t)(xmin) | (uint32_t)(xmax) << 8 | (uint32_t)(ymin) << 16 | (uint32_t)(ymax) << 24)
 
 static void
@@ -2129,9 +2121,9 @@ ipa_hardware_init(void)
 
 	need(&ipa_regs);
 	if (mpss_mona) {
-		/* ipa_data-v5.0.c:50-60: QSB max writes/reads = 0 (hardware max) */
-		wr(ipa_regs.base + IPA5_QSB_MAX_WRITES, 0);
-		wr(ipa_regs.base + IPA5_QSB_MAX_READS, 0);
+		/* ipa3_qmb_outstanding[IPA_5_2]: 13 writes and 13 reads at once to DDR */
+		wr(ipa_regs.base + IPA5_QSB_MAX_WRITES, 13);
+		wr(ipa_regs.base + IPA5_QSB_MAX_READS, 13);
 		/* ipa_main.c:368-413 + ipa_reg.h:305-307: divider 192 (0xbf), Qtime shifts 14/14/24, GRAN 0=100us(3) 1=1ms(4) 2=10ms(5) 3=10ms(5) */
 		wr(ipa_regs.base + IPA5_TIMERS_XO_CLK_DIV_CFG, 0);
 		wr(ipa_regs.base + IPA5_QTIME_TIMESTAMP_CFG, 0x180e8e);
@@ -2141,47 +2133,36 @@ ipa_hardware_init(void)
 		value = rd(ipa_regs.base + IPA5_COMP_CFG);
 		wr(ipa_regs.base + IPA5_COMP_CFG, value | 1u << 7 | 1u << 8);
 		wr(ipa_regs.base + IPA5_IDLE_INDICATION_CFG, 256);
-		/* ipa_data-v5.0.c:185-278: groups 0 (UL), 1 (DL), 4 (URLLC), 5 (U_RX_QC), dst 6 (DRB_IP) */
-		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_01(0), RSRC(3, 9, 4, 10));
-		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_23(0), 0);
-		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_45(0), RSRC(1, 63, 0, 63));
-		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_67(0), 0);
-		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_01(1), RSRC(9, 9, 12, 12));
-		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_23(1), 0);
-		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_45(1), RSRC(10, 10, 0, 0));
-		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_67(1), 0);
-		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_01(2), RSRC(9, 9, 24, 24));
-		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_23(2), 0);
-		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_45(2), RSRC(20, 20, 0, 0));
-		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_67(2), 0);
+		/*
+		 * ipa3_rsrc_src_grp_config / _dst_grp_config[IPA_5_2]: groups 0 (UL), 1 (DL), 2 (URLLC), destination 3 (DRB_IP):
+		 * packet contexts, descriptor lists, descriptor buffers, HPS DMARs, ACK entries; data sectors, DPS DMARs, ULSO.
+		 */
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_01(0), RSRC(1, 7, 1, 7));
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_23(0), RSRC(0, 5, 0, 0));
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_01(1), RSRC(8, 8, 8, 8));
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_23(1), RSRC(8, 8, 0, 0));
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_01(2), RSRC(10, 10, 12, 12));
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_23(2), RSRC(12, 12, 0, 0));
 		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_01(3), RSRC(0, 63, 0, 63));
-		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_23(3), 0);
-		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_45(3), RSRC(1, 63, 0, 63));
-		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_67(3), 0);
-		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_01(4), RSRC(22, 22, 16, 16));
-		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_23(4), 0);
-		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_45(4), RSRC(16, 16, 0, 0));
-		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_67(4), 0);
-		wr(ipa_regs.base + IPA5_DST_RSRC_GRP_01(0), RSRC(6, 6, 5, 5));
-		wr(ipa_regs.base + IPA5_DST_RSRC_GRP_23(0), 0);
-		wr(ipa_regs.base + IPA5_DST_RSRC_GRP_45(0), 0);
-		wr(ipa_regs.base + IPA5_DST_RSRC_GRP_67(0), RSRC(39, 39, 0, 0));
-		wr(ipa_regs.base + IPA5_DST_RSRC_GRP_01(1), RSRC(0, 3, 0, 3));
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_23(3), RSRC(0, 63, 0, 0));
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_01(4), RSRC(15, 15, 15, 15));
+		wr(ipa_regs.base + IPA5_SRC_RSRC_GRP_23(4), RSRC(12, 12, 0, 0));
+		wr(ipa_regs.base + IPA5_DST_RSRC_GRP_01(0), RSRC(3, 3, 3, 3));
+		wr(ipa_regs.base + IPA5_DST_RSRC_GRP_23(0), RSRC(0, 0, 23, 23));
+		wr(ipa_regs.base + IPA5_DST_RSRC_GRP_01(1), RSRC(1, 2, 1, 2));
 		wr(ipa_regs.base + IPA5_DST_RSRC_GRP_23(1), 0);
-		wr(ipa_regs.base + IPA5_DST_RSRC_GRP_45(1), 0);
-		wr(ipa_regs.base + IPA5_DST_RSRC_GRP_67(1), 0);
-		wr(ipa_regs.base + IPA5_DST_RSRC_GRP_01(2), RSRC(0, 63, 0, 63));
+		wr(ipa_regs.base + IPA5_DST_RSRC_GRP_01(2), RSRC(1, 63, 1, 63));
 		wr(ipa_regs.base + IPA5_DST_RSRC_GRP_23(2), 0);
-		wr(ipa_regs.base + IPA5_DST_RSRC_GRP_45(2), 0);
-		wr(ipa_regs.base + IPA5_DST_RSRC_GRP_67(2), 0);
-		/* ipa_reg-v5.0.c:87-97 + ipa_data-v5.0.c:89: DEF_PIPE=16, FRAG_DEF_PIPE=16, HDR_TABLE=1, RETAIN_HDR=1 */
-		wr(ipa_regs.base + IPA5_ROUTE, 16u | 16u << 8 | 1u << 26 | 1u << 27);
+		wr(ipa_regs.base + 0x6a0, 1u | 2u << 4);        /* RSRC_GRP_CFG: the source group 2 is the special one (ipa_rsrc_config[IPA_5_2]) */
+		wr(ipa_regs.base + 0x6a4, 0);                   /* RSRC_GRP_CFG_EXT */
+		/* the default pipe and that of fragments: our LAN endpoint (11); HDR_TABLE=1, RETAIN_HDR=1 */
+		wr(ipa_regs.base + IPA5_ROUTE, 11u | 11u << 8 | 1u << 26 | 1u << 27);
 		settle();
-		printf("mpss: ipa: v5 hardware set up: QSB %#x %#x, COMP_CFG %#x, idle %#x, route %#x, dst sectors %#x %#x\n",
+		printf("mpss: ipa: 5.2 hardware set up: QSB %#x %#x, COMP_CFG %#x, idle %#x, route %#x, dst sectors %#x %#x\n",
 		    rd(ipa_regs.base + IPA5_QSB_MAX_WRITES), rd(ipa_regs.base + IPA5_QSB_MAX_READS),
 		    rd(ipa_regs.base + IPA5_COMP_CFG), rd(ipa_regs.base + IPA5_IDLE_INDICATION_CFG),
 		    rd(ipa_regs.base + IPA5_ROUTE), rd(ipa_regs.base + IPA5_DST_RSRC_GRP_01(0)),
-		    rd(ipa_regs.base + IPA5_DST_RSRC_GRP_67(0)));
+		    rd(ipa_regs.base + IPA5_DST_RSRC_GRP_23(0)));
 		return;
 	}
 	/* QSB: 12 outstanding writes, 13 reads of 120 beats on the DDR master (ipa3_qmb_outstanding[IPA_4_11]) */
@@ -2314,6 +2295,7 @@ ipa_space_on(void)
 	bool used[256] = { false };
 	uint32_t scr0, idr0, idr1, matches, contexts, sees = 1u << 31 | IPA_STREAM, sees_uc = 1u << 31 | IPA_STREAM_UC;
 	uint64_t *root, *ddr, *soc, ttbr;
+	unsigned gigabytes = 8;
 
 	if (ipa_space.on) {
 		return true;
@@ -2384,13 +2366,23 @@ ipa_space_on(void)
 	for (unsigned g = (IPA_SPACE_BASE >> 30) + 1; g < (IPA_SPACE_BASE >> 30) + 8; g++) {
 		root[g] = ((uint64_t)g << 30) | IPA_BLOCK;
 	}
+	/* mona has the most of its DDR far above that (0x880000000 and up): every gigabyte with memory the kernel has */
+	for (unsigned g = (IPA_SPACE_BASE >> 30) + 8; mpss_mona && g < 64; g++) {
+		for (uint64_t at = (uint64_t)g << 30; at < (uint64_t)(g + 1) << 30; at += 0x200000) {
+			if (pmap_valid_address(at)) {
+				root[g] = ((uint64_t)g << 30) | IPA_BLOCK;
+				gigabytes++;
+				break;
+			}
+		}
+	}
 	root[IPA_IMEM >> 30] = kvtophys((vm_offset_t)soc) | IPA_TABLE;
 	FlushPoC_DcacheRegion(ipa_space.tables, 3 * 4096);
 	settle();
 	ttbr = kvtophys(ipa_space.tables) | (uint64_t)ipa_space.context << 48;
-	printf("mpss: ipa: THE SMMU IS ABOUT TO BE WRITTEN: context %u gets our tables (root %#llx: DDR from %#llx as it is, 1 GB, and "
+	printf("mpss: ipa: THE SMMU IS ABOUT TO BE WRITTEN: context %u gets our tables (root %#llx: DDR from %#llx as it is, %u GB, and "
 	    "the SoC's memory at %#llx) and match registers %u and %u send streams %#x and %#x through it (before: smr %#x s2cr %#x, "
-	    "smr %#x s2cr %#x, sctlr %#x)\n", ipa_space.context, ttbr & 0x0000fffffffff000ull, IPA_SPACE_BASE, IPA_IMEM, ipa_space.match,
+	    "smr %#x s2cr %#x, sctlr %#x)\n", ipa_space.context, ttbr & 0x0000fffffffff000ull, IPA_SPACE_BASE, gigabytes, IPA_IMEM, ipa_space.match,
 	    ipa_space.match_uc, IPA_STREAM, IPA_STREAM_UC, ipa_space.old_smr, ipa_space.old_s2cr, ipa_space.old_smr_uc, ipa_space.old_s2cr_uc,
 	    ipa_space.old_sctlr);
 	wr(apps_smmu_context.base + SMMU_CB_SCTLR, 0);
@@ -2644,6 +2636,7 @@ ipa_firmware_load(void)
 		if (hakios_ipa_data_setup()) {
 			hakios_cell_attach();
 		}
+		ipa_space_faults("after this processor's data path is set up");
 	}
 	ok = true;
 out:
@@ -5239,13 +5232,13 @@ ipa_client_receive(__unused void *context, uint32_t node, uint32_t port, const v
 	}
 }
 
-/* The IPA's local memory as IPA v4.11 (redwood) or IPA v5.0+ (mona: ipa_data-v5.0.c) lays it out, told to the modem. */
+/* The IPA's local memory as IPA 4.11 (redwood) or 5.2 (mona: ipa_5_2_mem_part) lays it out, told to the modem. */
 static void
 ipa_init_driver(void)
 {
 	uint8_t packet[200];
 	unsigned at = 7;
-	uint32_t routes = mpss_mona ? 11 : 8;   /* v5.0: modem_route_count = 11; v4.11: 8; modem_ipa_routes=N */
+	uint32_t routes = mpss_mona ? 11 : 8;   /* 5.2: 0 to 10 are the modem's; v4.11: 8; modem_ipa_routes=N */
 	const uint32_t o = ipa_mem_offset;
 
 	PE_parse_boot_argn("modem_ipa_routes", &routes, sizeof(routes));
@@ -5258,13 +5251,13 @@ ipa_init_driver(void)
 	packet[4] = 0;
 	at += qmi_put_u32(packet + at, 0x10, 3);                                /* platform: 3 = MSM Android */
 	if (mpss_mona) {
-		at += qmi_put_pair(packet + at, 0x11, o + 0x1708, o + 0x1708 + 0x0240 - 1); /* MODEM_HEADER */
-		at += qmi_put_pair(packet + at, 0x12, o + 0x1528, routes - 1);              /* V4_ROUTE */
-		at += qmi_put_pair(packet + at, 0x13, o + 0x1668, routes - 1);              /* V6_ROUTE */
-		at += qmi_put_u32(packet + at, 0x14, o + 0x1308);                           /* V4_FILTER */
-		at += qmi_put_u32(packet + at, 0x15, o + 0x1408);                           /* V6_FILTER */
-		at += qmi_put_pair(packet + at, 0x16, o + 0x3898, 0x0d48);                  /* MODEM */
-		at += qmi_put_u32(packet + at, 0x17, 23);                                   /* ctrl_comm_dest_end_pt: AP_MODEM_RX (23) */
+		at += qmi_put_pair(packet + at, 0x11, o + 0x0708, o + 0x0708 + 0x0240 - 1); /* MODEM_HEADER */
+		at += qmi_put_pair(packet + at, 0x12, o + 0x0528, routes - 1);              /* V4_ROUTE */
+		at += qmi_put_pair(packet + at, 0x13, o + 0x0668, routes - 1);              /* V6_ROUTE */
+		at += qmi_put_u32(packet + at, 0x14, o + 0x0308);                           /* V4_FILTER */
+		at += qmi_put_u32(packet + at, 0x15, o + 0x0408);                           /* V6_FILTER */
+		at += qmi_put_pair(packet + at, 0x16, o + 0x2898, 0x0d48);                  /* MODEM */
+		at += qmi_put_u32(packet + at, 0x17, 18);                                   /* ctrl_comm_dest_end_pt: our receive endpoint */
 	} else {
 		at += qmi_put_pair(packet + at, 0x11, o + 0x0688, o + 0x0688 + 0x0240 - 1); /* the modem's headers */
 		at += qmi_put_pair(packet + at, 0x12, o + 0x0508, routes - 1);              /* IPv4 routes */
@@ -5290,15 +5283,27 @@ ipa_init_driver(void)
 		}
 	}
 	if (mpss_mona) {
-		at += qmi_put_pair(packet + at, 0x19, o + 0x1b40, o + 0x1b40 + 0x0b20 - 1); /* MODEM_PROC_CTX */
-		at += qmi_put_pair(packet + at, 0x1b, o + 0x1488, routes - 1);              /* V4_ROUTE_HASHED */
-		at += qmi_put_pair(packet + at, 0x1c, o + 0x15c8, routes - 1);              /* V6_ROUTE_HASHED */
-		at += qmi_put_u32(packet + at, 0x1d, o + 0x1288);                           /* V4_FILTER_HASHED */
-		at += qmi_put_u32(packet + at, 0x1e, o + 0x1388);                           /* V6_FILTER_HASHED */
-		at += qmi_put_u32(packet + at, 0x1f, o + 0x2868);                           /* STATS_QUOTA_MODEM */
-		at += qmi_put_u32(packet + at, 0x20, o + 0x0060);
-		at += qmi_put_u32(packet + at, 0x21, o + 0x3870);                           /* STATS_DROP */
-		at += qmi_put_u32(packet + at, 0x22, o + 0x0020);
+		at += qmi_put_pair(packet + at, 0x19, o + 0x0b40, o + 0x0b40 + 0x0b20 - 1); /* MODEM_PROC_CTX */
+		at += qmi_put_pair(packet + at, 0x1b, o + 0x0488, routes - 1);              /* V4_ROUTE_HASHED */
+		at += qmi_put_pair(packet + at, 0x1c, o + 0x05c8, routes - 1);              /* V6_ROUTE_HASHED */
+		at += qmi_put_u32(packet + at, 0x1d, o + 0x0288);                           /* V4_FILTER_HASHED */
+		at += qmi_put_u32(packet + at, 0x1e, o + 0x0388);                           /* V6_FILTER_HASHED */
+		at += qmi_put_u32(packet + at, 0x1f, o + 0x1868);                           /* STATS_QUOTA_MODEM */
+		at += qmi_put_u32(packet + at, 0x20, 0x0060);
+		at += qmi_put_u32(packet + at, 0x21, o);                                    /* no drop statistics of its own on 5.2 */
+		at += qmi_put_u32(packet + at, 0x22, 0);
+		/* the filter statistics: address, size (52 of 16 bytes), the first and last index (ipa3_qmi_init_modem_send_sync_msg()) */
+		packet[at] = 0x23;
+		packet[at + 1] = 10;
+		packet[at + 2] = 0;
+		for (unsigned n = 0; n < 4; n++) {
+			packet[at + 3 + n] = (uint8_t)(0x1cd0u >> (8 * n));
+			packet[at + 7 + n] = (uint8_t)((52u * 16) >> (8 * n));
+		}
+		packet[at + 11] = 128;
+		packet[at + 12] = 128 + 52 - 1;
+		at += 13;
+		at += qmi_put_pair(packet + at, 0x24, 0, 0xb000);                           /* the shared item's size (the address not told) */
 	} else {
 		at += qmi_put_pair(packet + at, 0x19, o + 0x0ad0, o + 0x0ad0 + 0x0ac0 - 1); /* the modem's processing contexts */
 		at += qmi_put_pair(packet + at, 0x1b, o + 0x0488, routes - 1);              /* hashed IPv4 routes */
