@@ -38,6 +38,8 @@ bool hakios_ipa_transmit(uint8_t mux, const void *packet, size_t length);
 unsigned hakios_ipa_poll(void (*receive)(uint8_t mux, const uint8_t *packet, size_t length));
 /* What has gone through, for the log. */
 void hakios_ipa_status(char *to, size_t size);
+/* The hardware's own state, as text (mona). */
+void    hakios_ipa_chip(char *to, size_t size);
 
 /* ---- hakios.cell.c: the interface ---- */
 
