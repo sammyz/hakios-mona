@@ -319,16 +319,14 @@ cell_data_sysctl SYSCTL_HANDLER_ARGS
 	return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 SYSCTL_DECL(_kern_hakios);
-static int
-cell_chip_sysctl SYSCTL_HANDLER_ARGS
+/* The IPA's own state to the log, line by line (a remote shell's sysctl takes 1 KB). */
+void
+hakios_cell_chip_log(void)
 {
-#pragma unused(oidp, arg1, arg2)
 	char *text = kalloc_data(4096, Z_WAITOK | Z_ZERO);
-	int error;
 
 	hakios_ipa_chip(text, 4096);
-	/* line by line to the log (a remote shell's sysctl takes 1 KB); the caller gets a word */
-	for (char *line = text, *end; req->oldptr != USER_ADDR_NULL && *line != 0; line = end) {
+	for (char *line = text, *end; *line != 0; line = end) {
 		for (end = line; *end != 0 && *end != '\n'; end++) {
 		}
 		printf("cell: chip: %.*s\n", (int)(end - line), line);
@@ -336,9 +334,17 @@ cell_chip_sysctl SYSCTL_HANDLER_ARGS
 			end++;
 		}
 	}
-	error = SYSCTL_OUT(req, "in the log", 11);
 	kfree_data(text, 4096);
-	return error;
+}
+
+static int
+cell_chip_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	if (req->oldptr != USER_ADDR_NULL) {
+		hakios_cell_chip_log();
+	}
+	return SYSCTL_OUT(req, "in the log", 11);
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, cellular_chip, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, cell_chip_sysctl, "A",
     "the IPA's own state");
