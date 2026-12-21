@@ -35,7 +35,7 @@ What changed and when: **[CHANGELOG.md](CHANGELOG.md)**.
 | Texts | Work |
 | Calls: earpiece, microphone, Speaker button | Work. No echo cancelling: on the speaker, the microphone is turned down while the other side speaks |
 | Ringing for an incoming call | Works. 27 of iOS's ringtones fit in the image; the others stay silent |
-| Vibration | **Not confirmed yet**; its driver is not in here |
+| Vibration | Works (start with `haptic=5`). A long one stops after a second, rests for a second and goes on |
 | Metal | In progress, on `mona-metal` |
 | Charging under this kernel | Not done; charge in Android |
 | Camera, GPS, NFC, fingerprint, rotation, sleep | Not started |

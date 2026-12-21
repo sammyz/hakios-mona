@@ -51,6 +51,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <machine/machine_routines.h>
+#include <pexpert/device_tree.h>
 #include <pexpert/pexpert.h>
 #include <miscfs/devfs/devfs.h>
 #include <sys/conf.h>
@@ -348,10 +349,17 @@ regs_write(uint8_t reg, const uint8_t *values, unsigned count)
 #define SYSINT_FAULTS           0xe6            /* boost short circuit and over-voltage, under-voltage, over-current, over-temperature */
 #define HAPTIC_MAX_MS           1000
 
+#include "hakios.haptic_mona.inc"
+
 static void
 give_up(const char *why)
 {
 	broken = true;
+	if (mona) {
+		say("haptic: %s: THE MOTOR IS STOPPED (%s) and nothing more is done\n", why, mona_stop() ? "it answers" : "NO ANSWER");
+		(void)mh_put(0, 0x46, 0);
+		return;
+	}
 	say("haptic: %s: THE CHIP IS PUT INTO RESET (gpio%u low) and nothing more is done\n", why, PIN_RESET);
 	if (tlmm != 0) {
 		reset_pin(false);
@@ -400,6 +408,13 @@ healthy(const char *when)
 {
 	uint8_t flags = 0;
 
+	if (mona) {
+		if (!mona_healthy(when)) {
+			give_up("a fault");
+			return false;
+		}
+		return true;
+	}
 	if (!get(AW_SYSINT, &flags)) {
 		give_up("the flags could not be read");
 		return false;
@@ -537,6 +552,9 @@ static uint32_t states_seen;           /* the GLBRD5 states seen by the last wai
 static bool
 wait_standby(unsigned ms)
 {
+	if (mona) {
+		return !mona_playing;
+	}
 	states_seen = 0;
 	for (unsigned waited = 0; waited <= ms; waited += 2) {
 		uint8_t state = 0xff;
@@ -768,6 +786,14 @@ start_waveform(unsigned waveform, bool forever, uint8_t gain)
 {
 	uint8_t go = 0x01;
 
+	if (mona) {
+		if (!mona_start(forever, gain)) {
+			give_up("the start did not come through");
+			return false;
+		}
+		return true;
+	}
+
 	if (!put(AW_PLAYCFG3, 0x04) || !put(AW_WAVCFG1, (uint8_t)waveform) || !put(AW_WAVCFG2, 0x00) ||
 	    !put(AW_WAVCFG9, forever ? 0xf0 : 0x00) || !put(AW_PLAYCFG2, gain)) {
 		return false;
@@ -784,6 +810,14 @@ stop_waveform(void)
 {
 	uint8_t stop = 0x02;
 
+	if (mona) {
+		if (!mona_stop()) {
+			give_up("the stop did not come through");
+			return false;
+		}
+		return true;
+	}
+
 	if (!regs_write(AW_PLAYCFG4, &stop, 1) || !wait_standby(50)) {
 		give_up("it does not stop");
 		return false;
@@ -796,6 +830,10 @@ static unsigned
 chip_state(void)
 {
 	uint8_t state = 0xff;
+
+	if (mona) {
+		return mona_playing ? 7 : 0;
+	}
 
 	return get(AW_GLBRD5, &state) ? state & 0x0f : 0xff;
 }
@@ -836,6 +874,9 @@ serve(void)
 		uint32_t peak = heard_peak;
 		uint8_t gain = gain_for(peak);
 
+		if (mona) {
+			mona_tick(now);
+		}
 		switch (state) {
 		case IDLE:
 		case TAP:
@@ -892,7 +933,7 @@ serve(void)
 				followed = now;
 				heard_peak = 0;
 				if (peak != 0 && (gain > playing_gain + 8 || gain + 8 < playing_gain)) {
-					if (!put(AW_PLAYCFG2, gain)) {
+					if (mona ? !mona_gain(gain) : !put(AW_PLAYCFG2, gain)) {
 						break;
 					}
 					playing_gain = gain;
@@ -937,6 +978,18 @@ serve(void)
 static void
 haptic_thread(__unused void *parameter, __unused wait_result_t result)
 {
+	mona = mona_is_mona();
+	if (mona) {
+		if (!mona_setup()) {
+			say("haptic: mona: no vibration in this run\n");
+		} else if (level == 4) {
+			mona_once();
+		} else if (level == 5) {
+			serve();
+		}
+		say("haptic: done\n");
+		thread_terminate(current_thread());
+	}
 	tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
 	say("haptic: level %u: %s\n", level, level == 1 ? "a look, reading only" : level == 2 ? "the reset released, registers read" :
 	    level == 3 ? "the chip configured and its waveforms loaded, nothing played" : level == 4 ? "one effect played" :
@@ -994,6 +1047,11 @@ hakios_haptic_init(void)
 void
 hakios_haptic_quiesce(void)
 {
+	if (mona) {
+		leaving = true;
+		mona_quiesce();
+		return;
+	}
 	if (released && tlmm != 0) {
 		leaving = true;
 		reset_pin(false);
