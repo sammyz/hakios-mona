@@ -227,6 +227,8 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 		$DYN -framework CoreFoundation -framework CoreGraphics -framework CoreText -o obj/font_test src/font_test.c
 		$DYN -fobjc-arc -framework Foundation -framework SystemConfiguration -o obj/net_test src/net_test.m
 		$DYN -framework CoreFoundation -framework IOKit -o obj/rshell src/rshell.c            # (a way in over the network: boot-arg rshell=1)
+		# (CoreTelephony's XPC services, answered in CommCenter's place; from hakios-alioth: src/hk_telephony.m)
+		$DYN -fobjc-arc -framework Foundation -framework CoreTelephony -o obj/hk_telephony src/hk_telephony.m
 		# (the account database answers only a client with the entitlements its own daemons hold: src/store_test.m)
 		$DYN -fobjc-arc -framework Foundation -framework Accounts -o obj/store_test src/store_test.m &&
 			{ ${LDID:-ldid} -Ssrc/store_test.entitlements obj/store_test 2>/dev/null ||
@@ -304,6 +306,7 @@ if [ -d $IOS/rootfs/usr/lib ]; then
 	[ -f obj/apfs_mmap_test ] && cp obj/apfs_mmap_test root/bin/
 	[ -f obj/vol_ls ] && cp obj/vol_ls root/bin/
 	[ -f obj/rshell ] && cp obj/rshell root/bin/
+	[ -f obj/hk_telephony ] && cp obj/hk_telephony root/bin/ && cp com.hakios.telephony.plist root/LaunchDaemons/
 	[ -f obj/snap_test ] && cp obj/snap_test root/bin/
 	[ -f obj/font_test ] && cp obj/font_test root/bin/
 	[ -f obj/metal_test ] && cp obj/metal_test root/bin/
