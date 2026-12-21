@@ -432,6 +432,8 @@ static int imsrtp_dev_write(dev_t dev, struct uio *uio, int)
   return 0;
 }
 
+extern "C" void hakios_call_route_session(int on);   /* bsd/dev/hakios.cell.c */
+
 static int imsrtp_dev_ioctl(dev_t dev, u_long cmd, caddr_t data, int, struct proc *)
 {
   if (minor(dev) != 1 || !imsrtp_dev_lock) return ENOTTY;
@@ -443,6 +445,7 @@ static int imsrtp_dev_ioctl(dev_t dev, u_long cmd, caddr_t data, int, struct pro
     imsrtp_rx_head = imsrtp_rx_count = 0;
     imsrtp_rx_tapped = imsrtp_rx_dropped = imsrtp_tx_sent = imsrtp_tx_err = 0;
     imsrtp_route_active_fast = 1;
+    hakios_call_route_session(1);
     BB_LOG("imsrtp-data: route ON v%u local_port=%u remote_port=%u rtcp=%u\n",
            nr->ip_version, nr->local_port, nr->remote_port, nr->remote_rtcp);
   } else {
@@ -450,6 +453,7 @@ static int imsrtp_dev_ioctl(dev_t dev, u_long cmd, caddr_t data, int, struct pro
            imsrtp_rx_tapped, imsrtp_rx_dropped, imsrtp_tx_sent, imsrtp_tx_err);
     bzero(&imsrtp_route, sizeof imsrtp_route);
     imsrtp_route_active_fast = 0;
+    hakios_call_route_session(0);
     imsrtp_rx_head = imsrtp_rx_count = 0;
     IOLockWakeup(imsrtp_dev_lock, &imsrtp_rx_ring, false);
   }

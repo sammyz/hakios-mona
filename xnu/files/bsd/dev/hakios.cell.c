@@ -28,6 +28,7 @@
 #include <sys/hakios.net.h>
 #include <sys/hakios.ipa.h>
 #include "umi_baseband.h"
+#include "hakios_call_route.h"
 
 extern bool hakios_mpss_cc(void);
 
@@ -344,6 +345,59 @@ cell_data_sysctl SYSCTL_HANDLER_ARGS
 	return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 SYSCTL_DECL(_kern_hakios);
+
+/*
+ * The call screen's Speaker button (hakios_call_route.h). Anybody may write it: InCallService is the user "mobile".
+ * What is written counts only for the call it was meant for. Generation and route in one word, so neither is seen alone.
+ */
+static uint64_t call_route;             /* generation << 32 | route */
+static uint32_t call_generation;
+
+void hakios_call_route_session(int on);
+void
+hakios_call_route_session(int on)
+{
+	uint64_t value = 0;
+
+	if (on) {
+		uint32_t next = __atomic_add_fetch(&call_generation, 1, __ATOMIC_RELAXED);
+
+		value = (uint64_t)(next ? next : __atomic_add_fetch(&call_generation, 1, __ATOMIC_RELAXED)) << 32;
+	}
+	__atomic_store_n(&call_route, value, __ATOMIC_RELEASE);
+}
+
+static int
+call_route_sysctl SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint64_t now = __atomic_load_n(&call_route, __ATOMIC_ACQUIRE);
+	struct hakios_call_route route = { (uint32_t)(now >> 32), (int32_t)(uint32_t)now };
+	int error = SYSCTL_OUT(req, &route, sizeof(route));
+
+	if (error || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (req->newlen != sizeof(route)) {
+		return EINVAL;
+	}
+	error = SYSCTL_IN(req, &route, sizeof(route));
+	if (error) {
+		return error;
+	}
+	if (route.generation == 0 || (route.route != 0 && route.route != 1)) {
+		return EINVAL;
+	}
+	if (route.generation != (uint32_t)(now >> 32) ||
+	    !__atomic_compare_exchange_n(&call_route, &now, (uint64_t)route.generation << 32 | (uint32_t)route.route, false,
+	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		return EAGAIN;          /* (another call by now) */
+	}
+	printf("cell: the call's sound goes to the %s\n", route.route ? "speaker" : "earpiece");
+	return 0;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, call_audio_route, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,
+    call_route_sysctl, "S,hakios_call_route", "a call's sound: the earpiece or the speaker");
 /* The IPA's own state to the log, line by line (a remote shell's sysctl takes 1 KB). */
 void
 hakios_cell_chip_log(void)

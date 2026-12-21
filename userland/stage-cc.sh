@@ -91,6 +91,13 @@ PY
 chmod -R u+rwX,go+rX "$STAGE/preboot" "$STAGE/usrlocal" "$STAGE/carrier"
 rm -f "$STAGE"/LaunchDaemons/com.hakios.{cell,telephony}.plist
 
+echo "stage-cc.sh: the call screen's Speaker button"
+xnu-clang -arch arm64 -isysroot "${SDK:-$HOME/theos/sdks/iPhoneOS16.5.sdk}" -O1 -fobjc-arc -dynamiclib -Isrc \
+	-framework Foundation -framework UIKit -install_name /redwood/lib/libhakios.call-route.dylib \
+	-o "$STAGE/lib/libhakios.call-route.dylib" src/inject_call_route.m
+grep -q call-route "$STAGE/etc/inject.conf" ||
+	echo '/redwood/lib/libhakios.call-route.dylib InCallService' >> "$STAGE/etc/inject.conf"
+
 echo "stage-cc.sh: the call audio program"
 xnu-clang -arch arm64 -isysroot "${SDK:-$HOME/theos/sdks/iPhoneOS16.5.sdk}" -O2 -fobjc-arc -Isrc \
 	-I"$EVS/lib_com" -I"$EVS/lib_dec" -I"$EVS/lib_enc" -framework CoreFoundation -framework Foundation \
@@ -98,4 +105,6 @@ xnu-clang -arch arm64 -isysroot "${SDK:-$HOME/theos/sdks/iPhoneOS16.5.sdk}" -O2 
 llvm-strip obj/imsrtp_daemon
 install -m 755 obj/imsrtp_daemon "$STAGE/bin/imsrtp_daemon"
 grep -q imsrtp_daemon "$STAGE/etc/rc.jobs" || echo '/redwood/bin/imsrtp_daemon -d' >> "$STAGE/etc/rc.jobs"
+# (launchd does not start a job whose file others than its owner may write, and says nothing of it here)
+chmod -R go-w "$STAGE"
 echo "stage-cc.sh: $STAGE is ready"
