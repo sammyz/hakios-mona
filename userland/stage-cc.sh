@@ -91,6 +91,20 @@ PY
 chmod -R u+rwX,go+rX "$STAGE/preboot" "$STAGE/usrlocal" "$STAGE/carrier"
 rm -f "$STAGE"/LaunchDaemons/com.hakios.{cell,telephony}.plist
 
+# The ringtones and the vibration's timing are files of the system that the small image has not got. All of them are
+# 18 MB and the boot image has room for 4: the defaults (Opening, Reflection) and the small ones. RINGTONES="Name ..." for others.
+echo "stage-cc.sh: ringtones"
+7z x -y -o"$TMP" "$IOS/rootfs.dmg" 'Library/Ringtones/*.m4r' > /dev/null
+mkdir -p "$STAGE/ringtones"
+if [ -n "${RINGTONES:-}" ]; then
+	for t in $RINGTONES; do cp "$TMP/Library/Ringtones/$t.m4r" "$STAGE/ringtones/"; done
+else
+	find "$TMP/Library/Ringtones" -name '*.m4r' -size -200k -exec cp {} "$STAGE/ringtones/" \;
+fi
+# (Opening is the one iOS plays for a call here: without it a call neither rings nor vibrates)
+cp "$TMP/Library/Ringtones/"{Opening,Reflection}.m4r "$STAGE/ringtones/"
+chmod -R u+rwX,go+rX "$STAGE/ringtones"
+
 echo "stage-cc.sh: the call screen's Speaker button"
 xnu-clang -arch arm64 -isysroot "${SDK:-$HOME/theos/sdks/iPhoneOS16.5.sdk}" -O1 -fobjc-arc -dynamiclib -Isrc \
 	-framework Foundation -framework UIKit -install_name /redwood/lib/libhakios.call-route.dylib \
