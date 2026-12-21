@@ -33,10 +33,12 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
+#include "hakios_call_route.h"
 #include "hakios_imsrtp_abi.h"
 #include "hakios.audio.h"
 
@@ -255,6 +257,7 @@ struct call_ctx {
     int mic_fd;
     bool use_direct;
     bool speaker_mode;
+    volatile uint32_t duck_until_ms; /* the other side speaks until then (speaker only) */
     volatile bool running;
     struct hakios_imsrtp_event cfg;
 
@@ -731,20 +734,23 @@ mic_thread_fn(void *arg)
     uint32_t target_rate = c->cfg.clock_rate ? c->cfg.clock_rate : 16000;
     uint32_t decim = (target_rate == 8000) ? 6u : (target_rate == 16000 ? 3u : 1u);
     int16_t raw[OUT_FRAMES_20MS];
-    int16_t out[320];
+    int16_t out[OUT_FRAMES_20MS];
+    int32_t gain = 32768;
     uint32_t out_n = OUT_FRAMES_20MS / decim;
+    uint32_t left = 0;          /* samples of an unfinished group, kept at the start of raw for the next read */
 
     while (c->running && !g_quit && c->mic_fd >= 0) {
-        ssize_t n = read(c->mic_fd, raw, sizeof(raw));
+        ssize_t n = read(c->mic_fd, raw + left, sizeof(raw) - left * sizeof(int16_t));
         if (n <= 0) {
             if (n < 0 && errno == EINTR) continue;
             usleep(10000);
             continue;
         }
-        uint32_t got = (uint32_t)n / sizeof(int16_t);
+        uint32_t got = left + (uint32_t)n / sizeof(int16_t);
         uint32_t frames = got / decim;
         if (frames > out_n) frames = out_n;
         if (frames == 0) {
+            left = got;
             usleep(5000);
             continue;
         }
@@ -752,6 +758,11 @@ mic_thread_fn(void *arg)
             int32_t sum = 0;
             for (uint32_t k = 0; k < decim; k++) sum += raw[i * decim + k];
             int16_t s = (int16_t)(sum / (int32_t)decim);
+            /* On the speaker the microphone hears the other side too, and nothing here cancels the echo:
+             * while they speak it is turned down to an eighth. */
+            int32_t want = c->speaker_mode && (int32_t)(c->duck_until_ms - monotonic_ms()) > 0 ? 4096 : 32768;
+            gain += (want - gain) / 64;
+            s = (int16_t)(((int32_t)s * gain) >> 15);
             out[i] = s;
             int a = s < 0 ? -s : s;
             if (a > c->mic_peak) c->mic_peak = a;
@@ -759,6 +770,8 @@ mic_thread_fn(void *arg)
         c->mic_rms_acc += calc_rms(out, frames);
         c->mic_rms_cnt++;
         in_ring_push(out, frames);
+        left = got - frames * decim;
+        memmove(raw, raw + frames * decim, left * sizeof(int16_t));
     }
     return NULL;
 }
@@ -791,7 +804,7 @@ play_thread_fn(void *arg)
     int16_t stereo48[OUT_FRAMES_20MS * OUT_CH];
     bool prefilled = false;
     time_t last_stat = time(NULL);
-    time_t last_route_chk = time(NULL);
+    uint32_t last_route_chk = monotonic_ms();
 
     /* Wait for first incoming EVS RTP packet, then allow 60 ms JBM prefill */
     while (c->running && !g_quit && !c->evs_rx_has_pkt) {
@@ -817,7 +830,9 @@ play_thread_fn(void *arg)
         if (er == EVS_RX_NO_ERROR && n_out > 0) {
             c->play_frames++;
             c->rx_decoded++;
-            c->rx_rms_acc += calc_rms(pcm, n_out);
+            double level = calc_rms(pcm, n_out);
+            c->rx_rms_acc += level;
+            if (level > 200.0) c->duck_until_ms = monotonic_ms() + 250u;
             c->rx_rms_cnt++;
             for (uint32_t i = 0; i < n_out; i++) {
                 int v = pcm[i] < 0 ? -pcm[i] : pcm[i];
@@ -850,14 +865,18 @@ play_thread_fn(void *arg)
         }
 
         time_t now = time(NULL);
-        if (now - last_route_chk >= 1) {
+        if (monotonic_ms() - last_route_chk >= 100u) {
+            /* the call screen's Speaker button, by way of the kernel; or the flag file, for tests */
+            struct hakios_call_route r = { 0, 0 };
+            size_t size = sizeof(r);
             struct stat sb;
-            bool spk = (stat(SPEAKER_FLAG_PATH, &sb) == 0);
+            bool spk = (sysctlbyname(HAKIOS_CALL_ROUTE_SYSCTL, &r, &size, NULL, 0) == 0 && r.generation != 0 && r.route == 1) ||
+                       stat(SPEAKER_FLAG_PATH, &sb) == 0;
             if (spk != c->speaker_mode) {
                 c->speaker_mode = spk;
                 dlog("output: switched to %s mode", spk ? "speakerphone" : "earpiece-left");
             }
-            last_route_chk = now;
+            last_route_chk = monotonic_ms();
         }
         if (now - last_stat >= 5) {
             double avg_rms = c->rx_rms_cnt ? (c->rx_rms_acc / c->rx_rms_cnt) : 0.0;
@@ -916,6 +935,13 @@ tx_thread_fn(void *arg)
             evs_enc_st->total_brate = ACELP_13k20;
             evs_enc_st->last_total_brate = ACELP_13k20;
             evs_enc_st->max_bwidth = (rate >= 16000) ? WB : NB;
+            /* What io_ini_enc() sets besides. Without the mode (13.2 kbit/s is of the first) no speech is coded at all:
+             * frames of the right size with nothing but noise in them. */
+            evs_enc_st->codec_mode = MODE1;
+            evs_enc_st->last_codec_mode = MODE1;
+            evs_enc_st->rf_fec_indicator = 1;
+            evs_enc_st->interval_SID = FIXED_SID_RATE;
+            evs_enc_st->var_SID_rate_flag = 1;
             evs_enc_st->Opt_DTX_ON = 0;
             evs_enc_st->Opt_AMR_WB = 0;
             evs_enc_st->Opt_SC_VBR = 0;
