@@ -3,9 +3,11 @@
 Changes for the Moto G Stylus 2025 (`mona`) on top of HakiOS at `2404c652` (branch `legacy-hackios`). Newest first.
 The commit messages have the causes, the measurements and the credits. There are no numbered releases yet.
 
-## Unreleased
+## 2026-12-21: vibration
 
-- Vibration: a driver for this phone's motor is being tested.
+### Added
+- A driver for this phone's vibration motor, on the PM8350B power chip (`haptic=5`): iOS's taps and vibrations are felt.
+  A long vibration stops after a second, rests for a second and goes on.
 
 ## 2026-12-21: cellular
 
